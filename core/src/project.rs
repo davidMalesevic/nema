@@ -13,23 +13,26 @@ use uuid::Uuid;
 /// Unterordner im Projektordner, in dem Nema seine Ausgaben ablegt.
 pub const OUTPUT_FOLDER: &str = "Nema";
 
-/// Vorgeschlagene Zielordner innerhalb des Projektordners.
+/// Ordner, die Nema im Projektordner anlegt und selbst verwaltet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputDirs {
     /// `<Projektordner>/Nema` — enthält alle folgenden.
     pub root: PathBuf,
-    pub anonymized: PathBuf,
-    pub deanonymized: PathBuf,
-    pub runs: PathBuf,
+    /// Anonymisierte Exporte, je Lauf ein Unterordner: geht an die KI.
+    pub for_ai: PathBuf,
+    /// Hier legt man die bewerteten Dateien von der KI ab.
+    pub from_ai: PathBuf,
+    /// De-anonymisierte Ergebnisse, je Lauf ein Unterordner.
+    pub with_names: PathBuf,
 }
 
 impl OutputDirs {
     pub fn in_folder(folder: &Path) -> Self {
         let root = folder.join(OUTPUT_FOLDER);
         Self {
-            anonymized: root.join("anonymisiert"),
-            deanonymized: root.join("de-anonymisiert"),
-            runs: root.join("KI-Läufe"),
+            for_ai: root.join("Für die KI"),
+            from_ai: root.join("Von der KI zurück"),
+            with_names: root.join("Mit Namen"),
             root,
         }
     }
@@ -321,6 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn renamed_class_keeps_placeholder() {
+        let mut roster = Roster::default();
+        let a = roster.add_class("INF 24a");
+        let mut v = ProjectVault::new("Modul 319");
+        v.link_class(a, &roster);
+        let placeholder = roster::class_placeholder(a);
+        let term = |v: &ProjectVault| v.terms.iter().find(|t| t.replacement == placeholder).cloned().unwrap();
+        assert_eq!(term(&v).text, "INF 24a");
+
+        roster.class_mut(a).unwrap().name = "INF 25b".into();
+        assert!(v.sync_with_roster(&roster));
+        let t = term(&v);
+        assert_eq!((t.text.as_str(), t.active), ("INF 25b", true));
+        assert_eq!(v.terms.iter().filter(|t| t.replacement == placeholder).count(), 1);
+    }
+
+    #[test]
     fn old_project_files_load_without_classes() {
         let mut v = ProjectVault::new("Alt");
         v.persons.push(Person::new("Anna", "Müller"));
@@ -343,7 +363,7 @@ mod tests {
         v.folder = Some(PathBuf::from("/home/lp/M349"));
         let dirs = v.output_dirs().unwrap();
         assert_eq!(dirs.root, PathBuf::from("/home/lp/M349/Nema"));
-        for d in [&dirs.anonymized, &dirs.deanonymized, &dirs.runs] {
+        for d in [&dirs.for_ai, &dirs.from_ai, &dirs.with_names] {
             assert!(d.starts_with(&dirs.root));
         }
         let back: ProjectVault = serde_json::from_value(serde_json::to_value(&v).unwrap()).unwrap();

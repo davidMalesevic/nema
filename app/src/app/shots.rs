@@ -93,15 +93,35 @@ fn hit(location: &str, context: &str, matched: &str, replacement: &str, similari
 fn main_app(store: &VaultStore, mode: Mode) -> App {
     let mut app = App::blank(PathBuf::from("/home/demo/.local/share/nema"), true);
     app.mode_override = Some(mode);
+    app.open_path = |_| Ok(());
     app.enter_main(store.clone());
+    app
+}
+
+/// Wie nach einem Export mit vier möglichen Tippfehlern.
+fn with_export(app: &mut App, home: &std::path::Path) {
+    let root = home.join("Dokumente/Schule/Klassenarbeit_2026");
+    app.vault.as_mut().expect("Projekt").folder = Some(root.clone());
+    app.docs = (1..=5)
+        .map(|i| DocItem { path: root.join(format!("Abgaben/Arbeit_{i}_Gruppe_A.docx")), selected: i != 3 })
+        .collect();
     app.review = vec![
         hit("word/document.xml, Absatz 3", "…Müler unterschrieb…", "Müler", "Roth", 0.91),
         hit("Seite 2", "…Frau Kelller notierte…", "Kelller", "Linde", 0.88),
         hit("word/document.xml, Absatz 7", "…Anna Mühler hat…", "Mühler", "Roth", 0.84),
-        hit("Seite 4", "…Jonas Keler meldet…", "Keler", "Linde", 0.86),
     ];
     app.review[1].selected = false;
-    app
+    app.export_outcome = Some(Outcome {
+        folder: root.join("Nema/Für die KI/Nema-Export_20261215-101500"),
+        items: vec![
+            ResultItem {
+                kind: Msg::Success,
+                head: "Fertig — der Export-Ordner enthält nur Pseudonyme.".into(),
+                detail: "4 Dateien, 12 Ersetzungen  →  ~/Dokumente/Schule/Klassenarbeit_2026/Nema/Für die KI/Nema-Export_20261215-101500".into(),
+            },
+        ],
+    });
+    app.set_status(Status::Warning, "Anonymisiert: 4 Dateien, 12 Ersetzungen, 3 mögliche Tippfehler zu prüfen");
 }
 
 /// Sicherheitsnetz: kein Zugriff auf den echten OS-Schlüsselbund, kein echter Tresor.
@@ -118,19 +138,22 @@ fn bedienung() {
     let store = demo_store(&tmp);
     let app = main_app(&store, Mode::Light);
     let mut harness = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(1024.0, 680.0))
+        .with_size(egui::vec2(1024.0, 900.0))
         .build_state(|ctx, app: &mut App| app.ui(ctx), app);
     harness.run_steps(4);
 
-    // Tabs
+    // Ansichten in der Seitenleiste
     harness.get_by_label("Protokoll").click();
     harness.run_steps(3);
-    assert!(harness.state().tab == Tab::Log);
-    harness.get_by_label("Personen").click();
+    assert_eq!(harness.state().view, View::Log);
+    harness.get_by_label("Klassen & Begriffe").click();
     harness.run_steps(3);
-    assert!(harness.state().tab == Tab::Persons);
+    assert_eq!(harness.state().view, View::Classes);
+    harness.get_by_label("Klassenarbeit 2026").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view, View::Project);
 
-    // Klasse im Projekt verknüpfen und wieder lösen
+    // Schritt 1: Klasse im Projekt verknüpfen und wieder lösen
     assert_eq!(harness.state().vault.as_ref().unwrap().persons.len(), 3);
     harness.get_by_label("MED 25b · 4").click();
     harness.run_steps(3);
@@ -138,19 +161,16 @@ fn bedienung() {
     harness.get_by_label("MED 25b · 4").click();
     harness.run_steps(3);
     assert_eq!(harness.state().vault.as_ref().unwrap().persons.len(), 3);
-
-    // Tab «Klassen»: Lernende einer Klasse sehen
-    harness.get_by_label("Klassen").click();
+    harness.get_by_label("Klassen verwalten").click();
     harness.run_steps(3);
-    assert!(harness.state().tab == Tab::Classes);
-    harness.get_by_label("Personen").click();
-    harness.run_steps(3);
+    assert_eq!(harness.state().view, View::Classes);
 
     // Projekt in der Seitenleiste wählen
     let second = harness.state().projects[1].id;
     harness.get_by_label("Probe Mathe 3b").click();
     harness.run_steps(3);
     assert_eq!(harness.state().selected, Some(second));
+    assert_eq!(harness.state().view, View::Project);
 
     // Dialog «Projekt löschen»: Abbrechen und Esc lassen alles stehen
     harness.get_by_label("Projekt löschen").click();
@@ -178,6 +198,7 @@ fn bedienung() {
     assert!(harness.state().confirm == Confirm::None);
     assert_eq!(harness.state().projects.len(), 1);
     assert_eq!(harness.state().projects[0].name, "Klassenarbeit 2026");
+    assert!(harness.state().vault.is_some(), "nach dem Löschen ist das verbleibende Projekt offen");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -188,86 +209,107 @@ fn test_clipboard() -> Result<Vec<PathBuf>, String> {
     Ok(TEST_CLIPBOARD.lock().unwrap().clone())
 }
 
-/// Projektordner setzen, dann im Dateimanager kopierte Dateien per Strg+V
-/// auf die Karte unter dem Mauszeiger einfügen.
+/// Der ganze Ablauf über die Oberfläche: Projekt aus Ordner, Prüfungen werden
+/// eingelesen, anonymisieren, bewertete Dateien zurückholen; dazu Einfügen und Drop.
 #[test]
-fn projektordner_und_einfuegen() {
+fn ablauf_mit_projektordner() {
     use egui_kittest::kittest::Queryable as _;
     isolate();
-    let tmp = std::env::temp_dir().join(format!("nema-ui-paste-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("nema-ui-ablauf-{}", std::process::id()));
     let store = demo_store(&tmp.join("tresor"));
     let docs = tmp.join("Prüfungen M349");
-    std::fs::create_dir_all(docs.join("Nema/anonymisiert")).unwrap();
-    for f in ["a.docx", "b.pdf", "notiz.doc", "Nema/anonymisiert/alt_anonym.docx"] {
-        std::fs::write(docs.join(f), b"").unwrap();
-    }
+    std::fs::create_dir_all(docs.join("Nema/Für die KI/alt")).unwrap();
+    std::fs::write(docs.join("a.txt"), "Prüfung von Anna Müller\n").unwrap();
+    std::fs::write(docs.join("b.md"), "# Jonas Keller\n").unwrap();
+    std::fs::write(docs.join("notiz.doc"), b"").unwrap();
+    std::fs::write(docs.join("Nema/Für die KI/alt/x.txt"), "alt").unwrap();
 
     let mut app = main_app(&store, Mode::Light);
-    app.tab = Tab::Anonymize;
-    app.set_project_folder(Some(docs.clone()));
-    assert_eq!(app.out_dir_anon, Some(docs.join("Nema/anonymisiert")));
-    let id = app.selected.unwrap();
-    assert_eq!(store.load_project(id).unwrap().folder, Some(docs.clone()), "Projektordner gespeichert");
+    app.create_project_in(docs.clone());
+    assert_eq!(app.projects.len(), 3);
+    assert_eq!(app.vault.as_ref().unwrap().name, "Prüfungen M349");
+    let names = |list: &[DocItem]| list.iter().map(|d| super::file_name(&d.path)).collect::<Vec<_>>();
+    assert_eq!(names(&app.docs), ["a.txt", "b.md"], "Prüfungen eingelesen, Nemas Ausgaben und Unbekanntes nicht");
+    // nochmals derselbe Ordner: öffnet das bestehende Projekt
+    app.create_project_in(docs.clone());
+    assert_eq!(app.projects.len(), 3);
 
     let mut harness = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(1024.0, 900.0))
+        .with_size(egui::vec2(1024.0, 2400.0))
         .build_state(|ctx, app: &mut App| app.ui(ctx), app);
     harness.run_steps(4);
 
-    // Ordner als file://-URL (wie Dolphin) über Karte 2: Nemas Ausgaben bleiben draussen
-    let card2 = harness.get_by_label("De-Anonymisieren starten").rect().center();
-    harness.hover_at(card2);
-    let url = format!("file://{}", docs.display()).replace(' ', "%20").replace('ü', "%C3%BC");
-    harness.event(egui::Event::Paste(url));
+    // Ohne Personen kein Export
+    harness.get_by_label("2 Dateien anonymisieren").click();
     harness.run_steps(3);
-    let names = |files: &[PathBuf]| files.iter().map(|f| super::file_name(f)).collect::<Vec<_>>();
-    assert_eq!(names(&harness.state().deanon_files), ["a.docx", "b.pdf"]);
-    assert!(harness.state().anon_files.is_empty());
-
-    // Einzelne Datei als Pfad über Karte 1
-    let card1 = harness.get_by_label("Anonymisieren starten").rect().center();
-    harness.hover_at(card1);
-    harness.event(egui::Event::Paste(docs.join("a.docx").display().to_string()));
+    assert!(harness.state().export_outcome.is_none());
+    harness.get_by_label("INF 24a · 2").click();
     harness.run_steps(3);
-    assert_eq!(names(&harness.state().anon_files), ["a.docx"]);
+    assert_eq!(harness.state().vault.as_ref().unwrap().persons.len(), 2);
 
-    // Gewöhnlicher Text wird ignoriert
-    harness.event(egui::Event::Paste("Hallo".into()));
+    // Schritt 2: anonymisieren
+    harness.get_by_label("2 Dateien anonymisieren").click();
     harness.run_steps(3);
-    assert_eq!(harness.state().anon_files.len(), 1);
+    let export = harness.state().export_outcome.as_ref().expect("Export-Ergebnis").folder.clone();
+    assert!(export.starts_with(docs.join("Nema/Für die KI")), "{}", export.display());
+    let vault = harness.state().vault.clone().unwrap();
+    let anna = vault.assignment_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().full();
+    let out: Vec<PathBuf> = std::fs::read_dir(&export).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(out.len(), 2);
+    let a_out = out.iter().find(|p| p.extension().unwrap() == "txt").unwrap();
+    let text = std::fs::read_to_string(a_out).unwrap();
+    assert!(text.contains(&anna) && !text.contains("Müller"), "{text}");
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "Prüfung von Anna Müller\n", "Original unverändert");
 
-    // «Einfügen»: Dateiliste aus der Zwischenablage (wie von Dolphin) in Karte 1 bzw. Ordner in Karte 4
-    *TEST_CLIPBOARD.lock().unwrap() = vec![docs.join("b.pdf"), docs.join("notiz.doc")];
+    // Schritt 3: bewertete Datei in die Ablage legen, neu einlesen, Namen einsetzen
+    let inbox = docs.join("Nema/Von der KI zurück");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("bewertet.txt"), format!("Note 5.5 für {anna}\n")).unwrap();
+    harness.get_all_by_label("Neu einlesen").nth(1).unwrap().click();
+    harness.run_steps(3);
+    assert_eq!(names(&harness.state().back_docs), ["bewertet.txt"]);
+    harness.get_by_label("Namen in 1 Datei einsetzen").click();
+    harness.run_steps(3);
+    let back = harness.state().return_outcome.as_ref().unwrap_or_else(|| panic!("{}", harness.state().status)).folder.clone();
+    assert!(back.starts_with(docs.join("Nema/Mit Namen")), "{}", back.display());
+    let restored = std::fs::read_to_string(back.join("bewertet_deanonym.txt")).unwrap();
+    assert_eq!(restored, "Note 5.5 für Anna Müller\n");
+    assert_eq!(store.list_runs().unwrap().len(), 6, "beide Läufe im Protokoll");
+
+    // Einfügen aus der Zwischenablage (wie Dolphin): nur Dokumente, keine Doppelten
+    *TEST_CLIPBOARD.lock().unwrap() = vec![docs.join("a.txt"), docs.join("notiz.doc"), tmp.join("tresor")];
     harness.state_mut().clipboard_files = test_clipboard;
     harness.get_all_by_label("Einfügen").next().unwrap().click();
     harness.run_steps(3);
-    assert_eq!(names(&harness.state().anon_files), ["a.docx", "b.pdf"], "nur Dokumente, keine Doppelten");
-    *TEST_CLIPBOARD.lock().unwrap() = vec![docs.join("Nema/anonymisiert")];
-    harness.get_all_by_label("Einfügen").nth(3).unwrap().click();
-    harness.run_steps(3);
-    assert_eq!(harness.state().deanon_folder, Some(docs.join("Nema/anonymisiert")));
+    assert_eq!(names(&harness.state().docs), ["a.txt", "b.md"]);
+    assert!(harness.state().status_kind == Status::Warning, "notiz.doc übersprungen");
     TEST_CLIPBOARD.lock().unwrap().clear();
-    harness.get_all_by_label("Einfügen").next().unwrap().click();
+    harness.get_all_by_label("Einfügen").nth(1).unwrap().click();
     harness.run_steps(3);
     assert!(harness.state().status_kind == Status::Warning, "leere Zwischenablage → Hinweis");
 
-    // Projektwechsel: die Vorschläge des vorigen Projekts wandern nicht mit
+    // Pfad per Strg+V über Schritt 3 → dorthin
+    let step3 = harness.get_by_label("Ablage öffnen").rect().center();
+    harness.hover_at(step3);
+    let extra = tmp.join("zurueck.txt");
+    std::fs::write(&extra, "x").unwrap();
+    let url = format!("file://{}", extra.display());
+    harness.event(egui::Event::Paste(url));
+    harness.run_steps(3);
+    assert_eq!(names(&harness.state().back_docs), ["bewertet.txt", "zurueck.txt"]);
+
+    // Projektwechsel: Listen und Ergebnisse wandern nicht mit
     harness.get_by_label("Probe Mathe 3b").click();
     harness.run_steps(3);
-    assert!(harness.state().out_dir_anon.is_none());
-    harness.get_by_label("Klassenarbeit 2026").click();
+    assert!(harness.state().docs.is_empty() && harness.state().export_outcome.is_none());
+    assert!(harness.state().vault.as_ref().unwrap().folder.is_none(), "Altprojekt ohne Ordner");
+    harness.get_by_label("Prüfungen M349").click();
     harness.run_steps(3);
-    assert_eq!(harness.state().out_dir_anon, Some(docs.join("Nema/anonymisiert")), "Projektordner wieder aktiv");
-
-    // Projektordner entfernen: die vorgeschlagenen Zielordner verschwinden
-    harness.get_by_label("Entfernen").click();
-    harness.run_steps(3);
-    assert!(harness.state().vault.as_ref().unwrap().folder.is_none());
-    assert!(harness.state().out_dir_anon.is_none());
-    assert!(harness.state().run_root.is_none());
+    assert_eq!(names(&harness.state().docs), ["a.txt", "b.md"]);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 #[ignore = "braucht GPU/Software-Renderer; schreibt PNGs nach target/shots"]
@@ -299,70 +341,61 @@ fn shots() {
             app.unlock_msg = "Schlüsselbund nicht verfügbar — bitte Backup-Passwort eingeben.".into();
             app
         }),
-        ("03-personen", 680.0, |store, mode, _| {
+        ("03-projekt", 900.0, |store, mode, home| {
             let mut app = main_app(store, mode);
-            app.set_status(Status::Success, "Namensliste importiert — 3 Personen.");
+            let root = home.join("Dokumente/Schule/Klassenarbeit_2026");
+            app.vault.as_mut().expect("Projekt").folder = Some(root.clone());
+            app.docs = (1..=4).map(|i| DocItem { path: root.join(format!("Arbeit_{i}.docx")), selected: true }).collect();
+            app.set_status(Status::Success, "Projekt «Klassenarbeit_2026» angelegt, 4 Prüfungen gefunden. Als Nächstes die Klasse wählen.");
             app
         }),
-        ("04-personen-leer", 680.0, |store, mode, _| {
+        ("04-projekt-ohne-ordner", 680.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.review.clear();
             let id = app.projects[1].id;
             app.select_project(id);
-            app.set_status(Status::Error, "Importfehler: Zeile 14: E-Mail fehlt.");
             app
         }),
-        ("05-anonymisieren", 1180.0, |store, mode, home| {
+        ("05-nach-export", 1400.0, |store, mode, home| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Anonymize;
-            app.run_label = "Klassenarbeit 1".into();
-            app.run_files = (1..=5).map(|i| home.join(format!("Dokumente/Klassenarbeit_2026/Arbeit_{i}_Gruppe_A.docx"))).collect();
-            app.run_root = Some(home.join("Dokumente/Klassenarbeit_2026/KI-Export"));
-            app.push_result(Msg::Error, "Arbeit_5.pdf", "FEHLER: PDFium-Bibliothek nicht gefunden");
-            app.push_result(Msg::Warning, "Arbeit_4.pdf  →  Arbeit_4_anonym.pdf", "3 Ersetzungen (Keller: 1, Müller: 2) — ACHTUNG 1 Treffer stehen noch im Text: Müller");
-            app.push_result(Msg::Success, "Lauf ‹Klassenarbeit 1› exportiert", "5 Dateien, 12 Ersetzungen  →  ~/Dokumente/Klassenarbeit_2026/KI-Export/Klassenarbeit_1 · Tokens: Roth, Linde, Birke");
-            app.set_status(Status::Success, "Lauf ‹Klassenarbeit 1› exportiert — 5 Dateien, 12 Ersetzungen");
+            with_export(&mut app, home);
             app
         }),
-        ("12-projektordner", 900.0, |store, mode, home| {
+        ("06-personen", 1000.0, |store, mode, home| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Anonymize;
-            // nur im Speicher, damit die anderen Szenen den Demo-Tresor unverändert sehen
-            app.vault.as_mut().expect("Projekt").folder = Some(home.join("Dokumente/Schule/Leistungsbeurteilung (LB)/Klassenarbeit_2026"));
-            app.apply_project_dirs();
-            app
-        }),
-        ("06-review", 680.0, |store, mode, _| {
-            let mut app = main_app(store, mode);
-            app.tab = Tab::Review;
-            app.set_status(Status::Warning, "Fertig: 5 Dateien verarbeitet, 4 unscharfe Treffer in Review.");
+            app.vault.as_mut().expect("Projekt").folder = Some(home.join("Dokumente/Schule/Klassenarbeit_2026"));
+            app.show_persons = true;
             app
         }),
         ("07-protokoll", 680.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Log;
+            app.view = View::Log;
             app
         }),
         ("08-dialog", 680.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.set_status(Status::Success, "Namensliste importiert — 3 Personen.");
             app.confirm = Confirm::DeleteProject;
             app.dialog_focus = true;
             app
         }),
         ("09-schmal-protokoll", 600.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Log;
+            app.view = View::Log;
             app
         }),
         ("11-klassen", 900.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Classes;
+            app.view = View::Classes;
+            app
+        }),
+        ("12-klasse-umbenennen", 900.0, |store, mode, _| {
+            let mut app = main_app(store, mode);
+            app.view = View::Classes;
+            app.rename_class = app.sel_class.map(|id| (id, "INF 24b".into()));
             app
         }),
         ("10-breit-protokoll", 720.0, |store, mode, _| {
             let mut app = main_app(store, mode);
-            app.tab = Tab::Log;
+            app.view = View::Log;
             app
         }),
     ];

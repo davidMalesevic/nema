@@ -16,7 +16,6 @@ use nema_core::roster::{self, Roster};
 use nema_core::runs;
 use nema_core::store::{KeyMode, StoreError, VaultStore};
 use nema_core::uuid::Uuid;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -27,12 +26,19 @@ enum Screen {
     Main,
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Tab {
+mod classes;
+mod project_view;
+
+use project_view::{DocItem, DropTarget, Outcome};
+
+/// Was rechts neben der Seitenleiste steht.
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum View {
+    /// Das gewählte Projekt mit seinen drei Schritten
+    Project,
+    /// Klassen & Begriffe (für alle Projekte)
     Classes,
-    Persons,
-    Anonymize,
-    Review,
+    /// Protokoll aller Läufe
     Log,
 }
 
@@ -53,7 +59,7 @@ enum Confirm {
     DeleteClass(Uuid),
 }
 
-/// Eintrag der Ergebnisliste im Tab «Anonymisieren» (neueste oben).
+/// Meldung im Ergebnis eines Laufs.
 struct ResultItem {
     kind: Msg,
     head: String,
@@ -97,8 +103,7 @@ pub struct App {
     projects: Vec<ProjectMeta>,
     selected: Option<Uuid>,
     vault: Option<ProjectVault>,
-    new_project: String,
-    tab: Tab,
+    view: View,
     status: String,
     status_kind: Status,
     confirm: Confirm,
@@ -108,6 +113,9 @@ pub struct App {
     roster: Roster,
     sel_class: Option<Uuid>,
     new_class: String,
+    /// Klasse, die gerade umbenannt wird, und der Name im Eingabefeld.
+    rename_class: Option<(Uuid, String)>,
+    rename_focus: bool,
     cf_first: String,
     cf_last: String,
     cf_email: String,
@@ -123,21 +131,25 @@ pub struct App {
     pf_matr: String,
     delim: char,
 
-    // Anonymisieren
-    anon_files: Vec<PathBuf>,
-    deanon_files: Vec<PathBuf>,
-    out_dir_anon: Option<PathBuf>,
-    out_dir_deanon: Option<PathBuf>,
-    results: Vec<ResultItem>,
+    show_persons: bool,
+
+    // Schritt 2: anonymisieren
+    docs: Vec<DocItem>,
+    run_label: String,
+    export_outcome: Option<Outcome>,
+    /// Mögliche Tippfehler-Varianten aus dem letzten Export
     review: Vec<ReviewItem>,
 
-    // Läufe
-    run_label: String,
-    run_files: Vec<PathBuf>,
-    run_root: Option<PathBuf>,
-    deanon_folder: Option<PathBuf>,
+    // Schritt 3: Namen zurückholen
+    back_docs: Vec<DocItem>,
+    return_outcome: Option<Outcome>,
+
+    /// Schritt, dessen «Einfügen» geklickt wurde
+    paste_into: Option<DropTarget>,
     /// Liest im Dateimanager kopierte Dateien (in Tests ersetzt).
     clipboard_files: fn() -> Result<Vec<PathBuf>, String>,
+    /// Öffnet einen Ordner im Dateimanager (in Tests ersetzt).
+    open_path: fn(&Path) -> std::io::Result<()>,
 }
 
 /// Dekodiert ein PNG (include_bytes!) als Textur.
@@ -217,8 +229,7 @@ impl App {
             projects: Vec::new(),
             selected: None,
             vault: None,
-            new_project: String::new(),
-            tab: Tab::Persons,
+            view: View::Project,
             status: String::new(),
             status_kind: Status::Neutral,
             confirm: Confirm::None,
@@ -226,6 +237,8 @@ impl App {
             roster: Roster::default(),
             sel_class: None,
             new_class: String::new(),
+            rename_class: None,
+            rename_focus: false,
             cf_first: String::new(),
             cf_last: String::new(),
             cf_email: String::new(),
@@ -237,17 +250,16 @@ impl App {
             pf_email: String::new(),
             pf_matr: String::new(),
             delim: ';',
-            anon_files: Vec::new(),
-            deanon_files: Vec::new(),
-            out_dir_anon: None,
-            out_dir_deanon: None,
-            results: Vec::new(),
-            review: Vec::new(),
+            show_persons: false,
+            docs: Vec::new(),
             run_label: String::new(),
-            run_files: Vec::new(),
-            run_root: None,
-            deanon_folder: None,
+            export_outcome: None,
+            review: Vec::new(),
+            back_docs: Vec::new(),
+            return_outcome: None,
+            paste_into: None,
             clipboard_files: read_clipboard_files,
+            open_path: project_view::open_in_file_manager,
         }
     }
 
@@ -266,66 +278,38 @@ impl App {
     }
 
     fn select_project(&mut self, id: Uuid) {
-        let old = self.vault.as_ref().and_then(|v| v.output_dirs());
+        if self.selected != Some(id) {
+            // Listen und Ergebnisse gehören zum Projekt und wandern nicht mit.
+            self.docs.clear();
+            self.back_docs.clear();
+            self.export_outcome = None;
+            self.return_outcome = None;
+            self.review.clear();
+            self.run_label.clear();
+        }
         self.selected = Some(id);
         self.vault = self.store.as_ref().and_then(|s| s.load_project(id).ok());
         self.sync_current_project();
-        // Vorschläge des vorigen Projekts dürfen nicht mitwandern.
-        self.clear_suggested_dirs(old);
-        self.apply_project_dirs();
-    }
-
-    /// Setzt Zielordner zurück, die noch auf den Vorschlägen `old` stehen.
-    fn clear_suggested_dirs(&mut self, old: Option<OutputDirs>) {
-        let Some(old) = old else { return };
-        for (slot, suggested) in [
-            (&mut self.out_dir_anon, old.anonymized),
-            (&mut self.out_dir_deanon, old.deanonymized),
-            (&mut self.run_root, old.runs),
-        ] {
-            if slot.as_ref() == Some(&suggested) {
-                *slot = None;
-            }
-        }
-    }
-
-    /// Setzt die Zielordner auf die Vorschläge im Projektordner (falls gesetzt).
-    fn apply_project_dirs(&mut self) {
-        let Some(dirs) = self.vault.as_ref().and_then(|v| v.output_dirs()) else { return };
-        self.out_dir_anon = Some(dirs.anonymized);
-        self.out_dir_deanon = Some(dirs.deanonymized);
-        self.run_root = Some(dirs.runs);
+        self.rescan();
     }
 
     /// Legt den Projektordner fest (None = entfernen) und speichert das Projekt.
     fn set_project_folder(&mut self, folder: Option<PathBuf>) {
         let (Some(store), Some(mut vault)) = (self.store.clone(), self.vault.clone()) else { return };
-        let old = vault.output_dirs();
         vault.folder = folder;
         if let Err(e) = store.save_project(&vault) {
             self.set_status(Status::Error, format!("Speichern fehlgeschlagen: {e}"));
             return;
         }
-        let new = vault.output_dirs();
+        let shown = vault.folder.as_deref().map(widgets::display_path);
         self.vault = Some(vault);
-        match new {
-            Some(dirs) => {
-                self.apply_project_dirs();
-                self.set_status(Status::Success, format!("Projektordner gesetzt — Ergebnisse landen in {}.", widgets::display_path(&dirs.root)));
-            }
-            None => {
-                // Nur die bisherigen Vorschläge zurücksetzen, selbst gewählte Ordner bleiben.
-                self.clear_suggested_dirs(old);
-                self.set_status(Status::Neutral, "Projektordner entfernt.");
-            }
+        self.docs.clear();
+        self.back_docs.clear();
+        self.rescan();
+        match shown {
+            Some(dir) => self.set_status(Status::Success, format!("Projektordner: {dir} — {} Prüfungen gefunden.", self.docs.len())),
+            None => self.set_status(Status::Neutral, "Projektordner entfernt."),
         }
-    }
-
-    /// Ordner mit Nemas eigenen Ausgaben: beim Einsammeln ganzer Ordner überspringen.
-    fn output_dirs_to_skip(&self) -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = [&self.out_dir_anon, &self.out_dir_deanon, &self.run_root].into_iter().flatten().cloned().collect();
-        dirs.extend(self.vault.as_ref().and_then(|v| v.output_dirs()).map(|d| d.root));
-        dirs
     }
 
     /// Übernimmt Änderungen aus den verknüpften Klassen ins geöffnete Projekt.
@@ -354,10 +338,6 @@ impl App {
     fn set_status(&mut self, kind: Status, text: impl Into<String>) {
         self.status_kind = kind;
         self.status = text.into();
-    }
-
-    fn push_result(&mut self, kind: Msg, head: impl Into<String>, detail: impl Into<String>) {
-        self.results.insert(0, ResultItem { kind, head: head.into(), detail: detail.into() });
     }
 
     fn ensure_textures(&mut self, ctx: &egui::Context) {
@@ -425,6 +405,15 @@ fn centered_column(ctx: &egui::Context, p: &Palette, add_contents: impl FnOnce(&
             ui.add_space(32.0);
         });
     });
+}
+
+/// Eigene Scroll-Position je Ansicht.
+fn view_salt(view: View) -> &'static str {
+    match view {
+        View::Project => "view-project",
+        View::Classes => "view-classes",
+        View::Log => "view-log",
+    }
 }
 
 fn logo_image(ui: &mut Ui, logo: Option<egui::TextureId>, size: f32) {
@@ -653,43 +642,12 @@ impl App {
     fn ui_main(&mut self, ctx: &egui::Context) {
         let p = theme::palette(self.mode);
         let mode = self.mode;
-        let mode_label = match self.store.as_ref().map(|s| s.mode()) {
-            Some(KeyMode::Keychain) => "OS-Schlüsselbund",
-            Some(KeyMode::Password) => "Backup-Passwort",
-            None => "?",
-        };
-        let n_review = self.review.len();
-
-        // Tab-Leiste oben (über die ganze Breite)
-        egui::TopBottomPanel::top("nema-tabs")
-            .exact_height(44.0)
-            .frame(egui::Frame::new().fill(p.surface).inner_margin(Margin::symmetric(24, 0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 24.0;
-                    let tabs = [
-                        (Tab::Classes, "Klassen", None),
-                        (Tab::Persons, "Personen", None),
-                        (Tab::Anonymize, "Anonymisieren", None),
-                        (Tab::Review, "Review", (n_review > 0).then_some(n_review)),
-                        (Tab::Log, "Protokoll", None),
-                    ];
-                    for (t, label, badge) in tabs {
-                        if widgets::tab(ui, &p, self.tab == t, label, badge).clicked() {
-                            self.tab = t;
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        widgets::vault_pill(ui, &p, mode_label);
-                    });
-                });
-            });
 
         // Statusleiste unten (über die ganze Breite)
         let status_text = if self.status.is_empty() { "Bereit." } else { self.status.as_str() };
         widgets::status_bar(ctx, &p, if self.status.is_empty() { Status::Neutral } else { self.status_kind }, status_text);
 
-        // Seitenleiste: Projekte
+        // Seitenleiste: Projekte, darunter Klassen und Protokoll
         egui::SidePanel::left("nema-projects")
             .exact_width(theme::SIDEBAR_WIDTH)
             .resizable(false)
@@ -697,17 +655,15 @@ impl App {
             .show(ctx, |ui| self.ui_sidebar(ui, &p));
 
         // Inhalt
-        let tab = self.tab;
+        let view = self.view;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(view_salt(view)).auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    match tab {
-                        Tab::Classes => self.ui_classes(ui, &p, mode),
-                        Tab::Persons => self.ui_persons(ui, &p, mode),
-                        Tab::Anonymize => self.ui_anonymize(ui, &p, mode),
-                        Tab::Review => self.ui_review(ui, &p),
-                        Tab::Log => self.ui_log(ui, &p),
+                    match view {
+                        View::Project => self.ui_project(ui, &p, mode),
+                        View::Classes => self.ui_classes(ui, &p, mode),
+                        View::Log => self.ui_log(ui, &p),
                     }
                 });
             });
@@ -728,7 +684,7 @@ impl App {
                     let (name, count) = self.vault.as_ref().map(|v| (v.name.clone(), v.persons.len())).unwrap_or_default();
                     (
                         "Projekt löschen?",
-                        format!("Das Projekt «{name}» mit {count} Personen wird gelöscht. Das lässt sich nicht rückgängig machen."),
+                        format!("Das Projekt «{name}» mit {count} Personen und ihren Pseudonymen wird gelöscht. Die Dateien im Projektordner bleiben, ältere Exporte lassen sich danach aber nicht mehr de-anonymisieren."),
                         "Projekt löschen",
                     )
                 }
@@ -747,12 +703,17 @@ impl App {
     }
 
     fn ui_sidebar(&mut self, ui: &mut Ui, p: &Palette) {
+        let mode_label = match self.store.as_ref().map(|s| s.mode()) {
+            Some(KeyMode::Keychain) => "OS-Schlüsselbund",
+            Some(KeyMode::Password) => "Backup-Passwort",
+            None => "?",
+        };
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(RichText::new("PROJEKTE").font(widgets::semibold(13.0)).color(p.muted).extra_letter_spacing(0.5));
         ui.add_space(4.0);
 
-        // Fuss: Label 18 + 6 + Feld 36 + 12 + Button 36 + 12 + Button 36
-        const FOOTER_H: f32 = 156.0;
+        // Fuss: Button 36 + 16 + Trenner 1 + 12 + 2 Einträge (38 + 4) + 12 + Pill 28
+        const FOOTER_H: f32 = 36.0 + 16.0 + 1.0 + 12.0 + 2.0 * 42.0 + 12.0 + 28.0;
         let list_h = (ui.available_height() - FOOTER_H - 12.0).max(38.0);
         let mut to_select = None;
         egui::ScrollArea::vertical()
@@ -761,48 +722,82 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.projects.is_empty() {
-                    widgets::muted(ui, p, "Noch keine Projekte — unten ein Projekt anlegen.");
+                    widgets::muted(ui, p, "Noch keine Projekte.");
                 }
                 for proj in &self.projects {
-                    if widgets::project_item(ui, p, &proj.name, self.selected == Some(proj.id)).clicked() {
+                    let active = self.view == View::Project && self.selected == Some(proj.id);
+                    if widgets::project_item(ui, p, &proj.name, active).clicked() {
                         to_select = Some(proj.id);
                     }
                 }
             });
         if let Some(id) = to_select {
             self.select_project(id);
+            self.view = View::Project;
         }
 
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(12.0);
-        widgets::field_label(ui, p, "Neues Projekt");
-        ui.add_space(6.0);
-        let field = widgets::text_field(ui, p, &mut self.new_project, "Projektname", false);
-        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let create = Button::secondary("Neues Projekt…")
+            .icon(Icon::Plus)
+            .block()
+            .show(ui, p)
+            .on_hover_text("Ordner mit den Prüfungen wählen — er wird zum Projekt.")
+            .clicked();
+        if create {
+            if let Some(folder) = rfd::FileDialog::new().set_title("Ordner mit den Prüfungen wählen").pick_folder() {
+                self.create_project_in(folder);
+            }
+        }
+        ui.add_space(16.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0_f32, p.border));
         ui.add_space(12.0);
-        let create = Button::secondary("Anlegen").icon(Icon::Plus).block().show(ui, p).clicked();
-        if create || enter {
-            self.create_project();
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if widgets::project_item(ui, p, "Klassen & Begriffe", self.view == View::Classes).clicked() {
+            self.view = View::Classes;
+        }
+        if widgets::project_item(ui, p, "Protokoll", self.view == View::Log).clicked() {
+            self.view = View::Log;
         }
         ui.add_space(12.0);
-        if Button::danger("Projekt löschen").block().enabled(self.selected.is_some()).show(ui, p).clicked() {
-            self.confirm = Confirm::DeleteProject;
-            self.dialog_focus = true;
-        }
+        widgets::vault_pill(ui, p, mode_label);
     }
 
-    fn create_project(&mut self) {
-        let name = self.new_project.trim().to_string();
-        if name.is_empty() {
+    /// Legt ein Projekt für `folder` an (Name = Ordnername) und öffnet es.
+    /// Gibt es für den Ordner schon ein Projekt, wird dieses geöffnet.
+    fn create_project_in(&mut self, folder: PathBuf) {
+        let Some(store) = self.store.clone() else { return };
+        let existing = self
+            .projects
+            .iter()
+            .find(|m| store.load_project(m.id).ok().and_then(|v| v.folder).as_ref() == Some(&folder))
+            .map(|m| m.id);
+        if let Some(id) = existing {
+            self.select_project(id);
+            self.view = View::Project;
+            self.set_status(Status::Neutral, "Für diesen Ordner gibt es schon ein Projekt — es ist jetzt geöffnet.");
             return;
         }
-        let Some(store) = self.store.clone() else { return };
-        match store.create_project(&name) {
-            Ok(v) => {
+        let base = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Projekt".into());
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.projects.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        let result = store.create_project(&name).and_then(|mut v| {
+            v.folder = Some(folder);
+            store.save_project(&v).map(|_| v.id)
+        });
+        match result {
+            Ok(id) => {
                 self.projects = store.list_projects().unwrap_or_default();
-                self.select_project(v.id);
-                self.new_project.clear();
-                self.set_status(Status::Success, format!("Projekt «{name}» angelegt."));
+                self.select_project(id);
+                self.view = View::Project;
+                self.show_persons = false;
+                let hint = if self.roster.classes.is_empty() { "Als Nächstes eine Klasse anlegen." } else { "Als Nächstes die Klasse wählen." };
+                self.set_status(Status::Success, format!("Projekt «{name}» angelegt, {} Prüfungen gefunden. {hint}", self.docs.len()));
             }
             Err(e) => self.set_status(Status::Error, format!("Fehler: {e}")),
         }
@@ -815,853 +810,18 @@ impl App {
                 self.projects = store.list_projects().unwrap_or_default();
                 self.selected = None;
                 self.vault = None;
-                self.set_status(Status::Success, "Projekt gelöscht.");
+                if let Some(id) = self.projects.first().map(|p| p.id) {
+                    self.select_project(id);
+                }
+                self.set_status(Status::Success, "Projekt gelöscht. Die Dateien im Projektordner bleiben.");
             }
             Err(e) => self.set_status(Status::Error, format!("Löschen fehlgeschlagen: {e}")),
         }
     }
 
-    // ------------------------------------------------------------ Klassen
+}
 
-    fn create_class(&mut self) {
-        let name = self.new_class.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        if self.roster.classes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-            self.set_status(Status::Error, format!("Die Klasse «{name}» gibt es schon."));
-            return;
-        }
-        let id = self.roster.add_class(name.clone());
-        if self.roster_changed() {
-            self.sel_class = Some(id);
-            self.new_class.clear();
-            self.set_status(Status::Success, format!("Klasse «{name}» angelegt."));
-        }
-    }
-
-    fn delete_class(&mut self, id: Uuid) {
-        self.roster.remove_class(id);
-        if self.roster_changed() {
-            self.sel_class = self.roster.classes.first().map(|c| c.id);
-            self.set_status(Status::Success, "Klasse gelöscht.");
-        }
-    }
-
-    fn ui_classes(&mut self, ui: &mut Ui, p: &Palette, mode: Mode) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        widgets::h2(ui, p, "Klassen");
-        widgets::lede(ui, p, "Lernende einmal erfassen und in beliebig vielen Projekten verwenden.");
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.add_space(8.0);
-
-        // Klassenwahl
-        let mut select = None;
-        if !self.roster.classes.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for c in &self.roster.classes {
-                    let label = format!("{} · {}", c.name, c.persons.len());
-                    if widgets::chip(ui, p, self.sel_class == Some(c.id), false, &label).clicked() {
-                        select = Some(c.id);
-                    }
-                }
-            });
-        }
-        if let Some(id) = select {
-            self.sel_class = Some(id);
-        }
-        let mut create = false;
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.allocate_ui_with_layout(vec2(260.0, 36.0), Layout::top_down(Align::Min), |ui| {
-                if widgets::text_field(ui, p, &mut self.new_class, "Neue Klasse, z.B. INF 24a", false).lost_focus() && enter {
-                    create = true;
-                }
-            });
-            if Button::secondary("Klasse anlegen").icon(Icon::Plus).show(ui, p).clicked() {
-                create = true;
-            }
-        });
-        if create {
-            self.create_class();
-        }
-        ui.add_space(8.0);
-
-        let Some(class) = self.sel_class.and_then(|id| self.roster.class(id)).cloned() else {
-            widgets::empty_state(ui, p, Icon::UserPlus, "Noch keine Klasse — oben eine Klasse anlegen und danach die Namensliste importieren.");
-            ui.add_space(16.0);
-            self.ui_terms(ui, p, mode);
-            return;
-        };
-
-        // Kopf der gewählten Klasse: Name links, Import (Hauptaktion) rechts
-        let mut import = false;
-        let mut delete_class = false;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-            widgets::h3(ui, p, &class.name);
-            let replaced = if roster::class_name_is_replaced(&class.name) {
-                format!("{} Lernende · in Unterlagen: {}", class.persons.len(), roster::class_placeholder(class.id))
-            } else {
-                format!("{} Lernende · Name zu kurz, bleibt in Unterlagen stehen", class.persons.len())
-            };
-            ui.add(egui::Label::new(RichText::new(replaced).font(widgets::body(13.0)).color(p.muted)).truncate());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                import = Button::primary("Namensliste importieren…").icon(Icon::File).show(ui, p).clicked();
-                delim_combo(ui, p, &mut self.delim);
-                ui.label(RichText::new("Trennzeichen").font(widgets::medium(13.0)).color(p.text));
-            });
-        });
-        ui.add_space(4.0);
-
-        let mut to_delete = None;
-        if class.persons.is_empty() {
-            widgets::empty_state(ui, p, Icon::UserPlus, "Noch keine Lernenden — Liste importieren oder einzeln hinzufügen.");
-        } else {
-            let cols = [
-                Col::flex("Nachname", 1.1),
-                Col::flex("Vorname", 1.0),
-                Col::flex("E-Mail", 1.9),
-                Col::flex("Matrikel", 1.0),
-                Col::fixed("Aktion", 88.0).right(),
-            ];
-            widgets::table(ui, p, &cols, class.persons.len(), |ui, r, c| {
-                let person = &class.persons[r];
-                match c {
-                    0 => widgets::cell(ui, p, &person.last_name),
-                    1 => widgets::cell(ui, p, &person.first_name),
-                    2 => widgets::cell(ui, p, if person.emails.is_empty() { "—".to_string() } else { person.emails.join(", ") }),
-                    3 => widgets::cell(ui, p, person.matriculation.clone().unwrap_or_else(|| "—".into())),
-                    _ => {
-                        if widgets::link_button(ui, p, "löschen").clicked() {
-                            to_delete = Some(person.id);
-                        }
-                    }
-                }
-            });
-        }
-        ui.add_space(8.0);
-        let add = person_form(ui, p, mode, [&mut self.cf_last, &mut self.cf_first, &mut self.cf_email, &mut self.cf_matr]);
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
-            delete_class = Button::danger("Klasse löschen").small().show(ui, p).clicked();
-        });
-
-        // Aktionen anwenden
-        if import {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Listen", &["csv", "txt", "tsv"]).pick_file() {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => match csv_import::parse(&text, self.delim) {
-                        Ok(inputs) => {
-                            let n = inputs.len();
-                            if let Some(c) = self.roster.class_mut(class.id) {
-                                c.persons.extend(inputs.into_iter().map(|i| i.into_person()));
-                            }
-                            if self.roster_changed() {
-                                self.set_status(Status::Success, format!("Namensliste importiert — {n} Lernende in «{}».", class.name));
-                            }
-                        }
-                        Err(e) => self.set_status(Status::Error, format!("Importfehler: {e}")),
-                    },
-                    Err(e) => self.set_status(Status::Error, format!("Lesefehler: {e}")),
-                }
-            }
-        }
-        if add {
-            if let Some(person) = take_person(&mut self.cf_first, &mut self.cf_last, &mut self.cf_email, &mut self.cf_matr) {
-                if let Some(c) = self.roster.class_mut(class.id) {
-                    c.persons.push(person);
-                }
-                if self.roster_changed() {
-                    self.set_status(Status::Success, "Lernende Person hinzugefügt.");
-                }
-            }
-        }
-        if let Some(id) = to_delete {
-            if let Some(c) = self.roster.class_mut(class.id) {
-                c.persons.retain(|x| x.id != id);
-            }
-            if self.roster_changed() {
-                self.set_status(Status::Neutral, "Aus der Klasse entfernt. In bestehenden Projekten bleibt die Person als Einzelperson.");
-            }
-        }
-        if delete_class {
-            self.confirm = Confirm::DeleteClass(class.id);
-            self.dialog_focus = true;
-        }
-        ui.add_space(16.0);
-        self.ui_terms(ui, p, mode);
-    }
-
-    /// Weitere Begriffe (Schulname, Ort, Lehrperson …), die in allen Projekten ersetzt werden.
-    fn ui_terms(&mut self, ui: &mut Ui, p: &Palette, mode: Mode) {
-        let mut add = false;
-        let mut remove = None;
-        theme::card(p, mode).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::h3(ui, p, "Weitere Begriffe ersetzen");
-            widgets::muted(
-                ui,
-                p,
-                "Z.B. Schulname, Ort oder Name der Lehrperson. Sie werden in allen Projekten durch einen Platzhalter ersetzt und beim De-Anonymisieren zurückgesetzt. Die Namen der Klassen eines Projekts werden automatisch ersetzt.",
-            );
-            ui.add_space(4.0);
-            if !self.roster.terms.is_empty() {
-                let cols = [Col::flex("Begriff", 2.0), Col::flex("Platzhalter", 1.0), Col::fixed("Aktion", 88.0).right()];
-                let terms = &self.roster.terms;
-                widgets::table(ui, p, &cols, terms.len(), |ui, r, c| match c {
-                    0 => widgets::cell(ui, p, &terms[r].text),
-                    1 => widgets::cell_mono_line(ui, p, roster::term_placeholder(terms[r].id)),
-                    _ => {
-                        if widgets::link_button(ui, p, "löschen").clicked() {
-                            remove = Some(terms[r].id);
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.allocate_ui_with_layout(vec2(320.0, 36.0), Layout::top_down(Align::Min), |ui| {
-                    if widgets::text_field(ui, p, &mut self.new_term, "Begriff, z.B. Berufsschule Musterstadt", false).lost_focus() && enter {
-                        add = true;
-                    }
-                });
-                if Button::secondary("Hinzufügen").show(ui, p).clicked() {
-                    add = true;
-                }
-            });
-        });
-        if add && !self.new_term.trim().is_empty() {
-            let text = self.new_term.trim().to_string();
-            if self.roster.add_term(&text).is_some() {
-                if self.roster_changed() {
-                    self.new_term.clear();
-                    self.set_status(Status::Success, format!("Begriff «{text}» wird ab jetzt ersetzt."));
-                }
-            } else {
-                self.set_status(
-                    Status::Error,
-                    format!("«{text}» ist zu kurz (mindestens {} Zeichen) oder schon erfasst.", roster::MIN_TERM_LEN),
-                );
-            }
-        }
-        if let Some(id) = remove {
-            self.roster.remove_term(id);
-            if self.roster_changed() {
-                self.set_status(Status::Neutral, "Begriff entfernt. Ältere Unterlagen lassen sich weiterhin de-anonymisieren.");
-            }
-        }
-    }
-
-    // ------------------------------------------------------------ Personen
-
-    fn ui_persons(&mut self, ui: &mut Ui, p: &Palette, mode: Mode) {
-        let Some(mut vault) = self.vault.clone() else {
-            widgets::empty_state(ui, p, Icon::Folder, "Kein Projekt ausgewählt — links ein Projekt anlegen oder wählen.");
-            return;
-        };
-        let Some(store) = self.store.clone() else { return };
-        let mut dirty = false;
-
-        ui.spacing_mut().item_spacing.y = 2.0;
-        widgets::h2(ui, p, &vault.name);
-        widgets::lede(ui, p, &format!("{} Personen mit Pseudonymen", vault.persons.len()));
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.add_space(8.0);
-
-        // Klassen dieses Projekts
-        let mut goto_classes = false;
-        theme::card(p, mode).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                ui.label(RichText::new("Klassen in diesem Projekt").font(widgets::semibold(15.0)).color(p.text));
-                ui.label(RichText::new("Anklicken, um eine Klasse hinzuzufügen oder zu entfernen").font(widgets::body(13.0)).color(p.muted));
-            });
-            if self.roster.classes.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.label(RichText::new("Noch keine Klassen erfasst.").font(widgets::body(14.0)).color(p.muted));
-                    goto_classes = Button::secondary("Klassen verwalten").small().show(ui, p).clicked();
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    for c in &self.roster.classes {
-                        let linked = vault.class_ids.contains(&c.id);
-                        let label = format!("{} · {}", c.name, c.persons.len());
-                        if widgets::chip(ui, p, linked, true, &label).clicked() {
-                            if linked {
-                                vault.unlink_class(c.id, &self.roster);
-                            } else {
-                                vault.link_class(c.id, &self.roster);
-                            }
-                            dirty = true;
-                        }
-                    }
-                });
-            }
-        });
-        if goto_classes {
-            self.tab = Tab::Classes;
-        }
-        ui.add_space(8.0);
-
-        if vault.persons.is_empty() {
-            widgets::empty_state(ui, p, Icon::UserPlus, "Noch keine Personen — oben eine Klasse hinzufügen oder unten einzeln erfassen.");
-        } else {
-            let cols = [
-                Col::flex("Nachname", 1.1),
-                Col::flex("Vorname", 1.0),
-                Col::flex("E-Mail", 1.7),
-                Col::flex("Klasse", 1.0),
-                Col::flex("Pseudonym", 1.5),
-                Col::fixed("Aktion", 88.0).right(),
-            ];
-            let mut to_delete = None;
-            widgets::table(ui, p, &cols, vault.persons.len(), |ui, r, c| {
-                let person = &vault.persons[r];
-                let class = vault.class_of(person.id, &self.roster);
-                match c {
-                    0 => widgets::cell(ui, p, &person.last_name),
-                    1 => widgets::cell(ui, p, &person.first_name),
-                    2 => widgets::cell(ui, p, if person.emails.is_empty() { "—".to_string() } else { person.emails.join(", ") }),
-                    3 => match class {
-                        Some(name) => widgets::cell(ui, p, name),
-                        None => {
-                            ui.add(egui::Label::new(RichText::new("einzeln").font(widgets::body(14.0)).color(p.muted)).truncate());
-                        }
-                    },
-                    4 => {
-                        let pseudo = vault
-                            .assignment_for(person.id)
-                            .map(|a| format!("{}, {}", a.last_name, a.first_name))
-                            .unwrap_or_default();
-                        widgets::cell_mono_line(ui, p, pseudo);
-                    }
-                    _ => {
-                        // Lernende einer Klasse werden über die Klasse verwaltet
-                        if class.is_none() && widgets::link_button(ui, p, "löschen").clicked() {
-                            to_delete = Some(person.id);
-                        }
-                    }
-                }
-            });
-            if let Some(id) = to_delete {
-                vault.persons.retain(|x| x.id != id);
-                vault.pseudonyms.retain(|a| a.person_id != id);
-                dirty = true;
-                self.set_status(Status::Neutral, "Person entfernt.");
-            }
-        }
-        ui.add_space(8.0);
-
-        // Einzelne Person nur für dieses Projekt
-        ui.label(RichText::new("Einzelne Person nur für dieses Projekt").font(widgets::medium(13.0)).color(p.muted));
-        let add = person_form(ui, p, mode, [&mut self.pf_last, &mut self.pf_first, &mut self.pf_email, &mut self.pf_matr]);
-        if add {
-            if let Some(person) = take_person(&mut self.pf_first, &mut self.pf_last, &mut self.pf_email, &mut self.pf_matr) {
-                vault.persons.push(person);
-                dirty = true;
-                self.set_status(Status::Success, "Person hinzugefügt.");
-            }
-        }
-
-        // Einzelpersonen (z.B. aus älteren Projekten) als Klasse übernehmen
-        let singles: Vec<Person> = vault.persons.iter().filter(|x| vault.class_of(x.id, &self.roster).is_none()).cloned().collect();
-        let mut promote = false;
-        if singles.len() >= 2 {
-            ui.add_space(8.0);
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} Personen ohne Klasse:", singles.len())).font(widgets::body(13.0)).color(p.muted),
-                );
-                ui.allocate_ui_with_layout(vec2(220.0, 36.0), Layout::top_down(Align::Min), |ui| {
-                    if widgets::text_field(ui, p, &mut self.promote_name, "Name der Klasse", false).lost_focus() && enter {
-                        promote = true;
-                    }
-                });
-                if Button::secondary("Als Klasse speichern").show(ui, p).clicked() {
-                    promote = true;
-                }
-            });
-        }
-        if promote {
-            let name = self.promote_name.trim().to_string();
-            if name.is_empty() {
-                self.set_status(Status::Error, "Bitte einen Namen für die Klasse eingeben.");
-            } else if self.roster.classes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-                self.set_status(Status::Error, format!("Die Klasse «{name}» gibt es schon."));
-            } else {
-                // gleiche Personen-IDs: die Pseudonyme dieses Projekts bleiben gültig
-                let n = singles.len();
-                let id = self.roster.add_class_with(name.clone(), singles);
-                match store.save_roster(&self.roster) {
-                    Ok(()) => {
-                        vault.class_ids.push(id);
-                        dirty = true;
-                        self.promote_name.clear();
-                        self.set_status(Status::Success, format!("Klasse «{name}» mit {n} Lernenden gespeichert."));
-                    }
-                    Err(e) => {
-                        self.roster.remove_class(id);
-                        self.set_status(Status::Error, format!("Klassen speichern fehlgeschlagen: {e}"));
-                    }
-                }
-            }
-        }
-
-        // Nur speichern, wenn sich etwas geändert hat (nicht in jedem Frame).
-        if vault.ensure_pseudonyms() || dirty {
-            match store.save_project(&vault) {
-                Ok(()) => self.vault = Some(vault),
-                Err(e) => self.set_status(Status::Error, format!("Speichern fehlgeschlagen: {e}")),
-            }
-        }
-    }
-
-    // ------------------------------------------------------------ Anonymisieren
-
-    fn ui_anonymize(&mut self, ui: &mut Ui, p: &Palette, mode: Mode) {
-        let Some(vault) = self.vault.clone() else {
-            widgets::empty_state(ui, p, Icon::Folder, "Kein Projekt ausgewählt — links ein Projekt wählen, sonst fehlen die Pseudonyme.");
-            return;
-        };
-        ui.spacing_mut().item_spacing.y = 2.0;
-        widgets::h2(ui, p, &vault.name);
-        widgets::lede(ui, p, "Vier Schritte, von der Anonymisierung bis zurück zu den Namen");
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.add_space(8.0);
-        if let Some(folder) = project_folder_row(ui, p, vault.folder.as_deref()) {
-            self.set_project_folder(folder);
-        }
-        ui.add_space(4.0);
-
-        // Per Drag & Drop oder Strg+V angekommene Pfade: gehen an die Karte unter dem Mauszeiger.
-        let incoming = incoming_paths(ui.ctx());
-        let card_rects: [Cell<Option<Rect>>; 4] = Default::default();
-        // Karte, deren «Einfügen» geklickt wurde
-        let paste_into: Cell<Option<usize>> = Cell::new(None);
-        let paste = |card: usize, clicked: bool| {
-            if clicked {
-                paste_into.set(Some(card));
-            }
-        };
-        let start = vault.folder.as_deref();
-        let skip = self.output_dirs_to_skip();
-
-        let mut do_anon = false;
-        let mut do_deanon = false;
-        let mut do_export = false;
-        let mut do_deanon_run = false;
-
-        card_row(
-            ui,
-            "row-1",
-            |ui, min_h| {
-                let h = widgets::section_card(ui, p, mode, 1, "Anonymisieren", "Echtname → Pseudonym", min_h, |ui| {
-                    paste(0, file_picker(ui, p, "Prüfungen auswählen…", &mut self.anon_files, start, &skip));
-                    folder_picker(ui, p, "Zielordner wählen…", &mut self.out_dir_anon, start);
-                    let ready = !self.anon_files.is_empty() && self.out_dir_anon.is_some();
-                    do_anon = card_action(ui, p, "Anonymisieren starten", ready);
-                });
-                card_rects[0].set(Some(ui.min_rect()));
-                h
-            },
-            |ui, min_h| {
-                let h = widgets::section_card(ui, p, mode, 2, "De-Anonymisieren", "Pseudonym → Echtname", min_h, |ui| {
-                    paste(1, file_picker(ui, p, "Dateien auswählen…", &mut self.deanon_files, start, &skip));
-                    folder_picker(ui, p, "Zielordner wählen…", &mut self.out_dir_deanon, start);
-                    let ready = !self.deanon_files.is_empty() && self.out_dir_deanon.is_some();
-                    do_deanon = card_action(ui, p, "De-Anonymisieren starten", ready);
-                });
-                card_rects[1].set(Some(ui.min_rect()));
-                h
-            },
-        );
-        ui.add_space(8.0);
-        // Karte 4 teilt sich den Zielordner mit Karte 2: eigene Kopie für die Anzeige, danach zurückschreiben.
-        let mut deanon_target = self.out_dir_deanon.clone();
-        // Lauf-Ordner liegen im Export-Oberordner: Dialog dort starten.
-        let run_start = self.run_root.clone();
-        card_row(
-            ui,
-            "row-2",
-            |ui, min_h| {
-                let h = widgets::section_card(ui, p, mode, 3, "Lauf exportieren", "Ordner für die KI", min_h, |ui| {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        widgets::field_label(ui, p, "Bezeichnung");
-                        widgets::text_field(ui, p, &mut self.run_label, "z.B. Klassenarbeit 2026-06-01", false);
-                        widgets::help(ui, p, "Nur fürs Protokoll. Der Export-Ordner und die Dateien bekommen neutrale Namen.");
-                    });
-                    ui.add_space(4.0);
-                    paste(2, file_picker(ui, p, "Prüfungen auswählen…", &mut self.run_files, start, &skip));
-                    folder_picker(ui, p, "Export-Oberordner…", &mut self.run_root, start);
-                    let ready = !self.run_files.is_empty() && self.run_root.is_some();
-                    do_export = card_action(ui, p, "Lauf exportieren", ready);
-                });
-                card_rects[2].set(Some(ui.min_rect()));
-                h
-            },
-            |ui, min_h| {
-                let h = widgets::section_card(ui, p, mode, 4, "Lauf-Ordner de-anonymisieren", "Nach der KI-Bewertung", min_h, |ui| {
-                    paste(3, run_folder_picker(ui, p, &mut self.deanon_folder, run_start.as_deref().or(start)));
-                    folder_picker(ui, p, "Zielordner wählen…", &mut deanon_target, start);
-                    let ready = self.deanon_folder.is_some() && deanon_target.is_some();
-                    do_deanon_run = card_action(ui, p, "Lauf de-anonymisieren", ready);
-                });
-                card_rects[3].set(Some(ui.min_rect()));
-                h
-            },
-        );
-        self.out_dir_deanon = deanon_target;
-
-        if let Some(card) = paste_into.get() {
-            match (self.clipboard_files)() {
-                Ok(paths) if !paths.is_empty() => self.accept_paths(card, paths, &skip),
-                Ok(_) => self.set_status(Status::Warning, "In der Zwischenablage liegen keine Dateien — im Dateimanager markieren und Strg+C drücken."),
-                Err(e) => self.set_status(Status::Error, format!("Zwischenablage nicht lesbar: {e}")),
-            }
-        }
-        if !incoming.is_empty() {
-            let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
-            let rects = card_rects.map(Cell::into_inner);
-            self.accept_paths(drop_target(&rects, pointer), incoming, &skip);
-        }
-
-        if do_anon {
-            self.run_files(&vault, true);
-        }
-        if do_deanon {
-            self.run_files(&vault, false);
-        }
-        if do_export {
-            self.export_run(&vault);
-        }
-        if do_deanon_run {
-            self.deanon_run(&vault);
-        }
-
-        if !self.results.is_empty() {
-            ui.add_space(8.0);
-            theme::card(p, mode).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    widgets::h3(ui, p, "Ergebnisse");
-                    ui.label(RichText::new("neueste oben").font(widgets::body(13.0)).color(p.muted));
-                });
-                ui.add_space(4.0);
-                for item in &self.results {
-                    widgets::message_with(ui, p, item.kind, |ui, fg| {
-                        ui.add(egui::Label::new(RichText::new(&item.head).font(widgets::semibold(14.0)).color(fg)).wrap());
-                        ui.add(egui::Label::new(RichText::new(&item.detail).font(widgets::body(14.0)).color(fg)).wrap());
-                    });
-                }
-            });
-        }
-    }
-
-    /// Übernimmt gezogene oder eingefügte Pfade in Karte `target` (0–3).
-    fn accept_paths(&mut self, target: usize, paths: Vec<PathBuf>, skip: &[PathBuf]) {
-        if target == 3 {
-            match paths.into_iter().find(|p| p.is_dir()) {
-                Some(dir) => {
-                    self.set_status(Status::Success, format!("Lauf-Ordner übernommen: {}", widgets::display_path(&dir)));
-                    self.deanon_folder = Some(dir);
-                }
-                None => self.set_status(Status::Warning, "Karte 4 braucht einen Lauf-Ordner, keine einzelnen Dateien."),
-            }
-            return;
-        }
-        let mut docs = Vec::new();
-        let mut skipped = Vec::new();
-        for path in paths {
-            if path.is_dir() {
-                let (found, not_supported) = collect_documents(&path, skip);
-                docs.extend(found);
-                skipped.extend(not_supported);
-            } else if formats::is_supported(&path) {
-                docs.push(path);
-            } else {
-                skipped.push(path);
-            }
-        }
-        let (list, card) = match target {
-            1 => (&mut self.deanon_files, "De-Anonymisieren"),
-            2 => (&mut self.run_files, "Lauf exportieren"),
-            _ => (&mut self.anon_files, "Anonymisieren"),
-        };
-        let before = list.len();
-        add_unique(list, docs);
-        let added = list.len() - before;
-        let mut msg = match added {
-            0 => "Keine neuen unterstützten Dateien dabei.".to_string(),
-            1 => format!("1 Datei zu «{card}» hinzugefügt."),
-            n => format!("{n} Dateien zu «{card}» hinzugefügt."),
-        };
-        if let Some(s) = formats::summarize_skipped(&skipped) {
-            msg.push_str(&format!(" Übersprungen: {s}."));
-        }
-        let kind = if added == 0 || !skipped.is_empty() { Status::Warning } else { Status::Success };
-        self.set_status(kind, msg);
-    }
-
-    fn run_files(&mut self, vault: &ProjectVault, anonymize: bool) {
-        let (files, out_dir) = if anonymize {
-            (self.anon_files.clone(), self.out_dir_anon.clone())
-        } else {
-            (self.deanon_files.clone(), self.out_dir_deanon.clone())
-        };
-        let Some(out_dir) = out_dir else {
-            self.set_status(Status::Error, "Bitte zuerst einen Zielordner wählen.");
-            return;
-        };
-        if files.is_empty() {
-            self.set_status(Status::Error, "Bitte zuerst Dateien auswählen.");
-            return;
-        }
-        // Vorgeschlagene Zielordner (Projektordner) gibt es beim ersten Lauf noch nicht.
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            self.set_status(Status::Error, format!("Zielordner nicht anlegbar: {e}"));
-            return;
-        }
-        self.review.clear();
-        let mapping = if anonymize {
-            mapping::anonymize_mapping(vault)
-        } else {
-            mapping::deanonymize_mapping(vault)
-        };
-        // Tippfehler-Suche nur für Personen, nicht für Klassennamen und Begriffe
-        let scan_mapping = mapping::person_mapping(vault, anonymize);
-        let suffix = if anonymize { "_anonym" } else { "_deanonym" };
-        let mut any_error = false;
-        let mut any_residual = false;
-        let mut no_person: usize = 0;
-        let outputs = formats::output_paths(&files, &out_dir, &mapping, suffix);
-        for (f, out) in files.iter().zip(&outputs) {
-            let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "datei".into());
-            let result = out
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .map_err(|e| e.to_string())
-                .and_then(|_| formats::process_file(f, out, &mapping).map_err(|e| e.to_string()));
-            match result {
-                Ok(stats) => {
-                    let mut msg = format!("{} Ersetzungen ({})", stats.replacements, fmt_per_identifier(&stats.per_identifier));
-                    let residual = !stats.residual_matches.is_empty();
-                    if residual {
-                        msg.push_str(&format!(" — ACHTUNG {} Treffer stehen noch im Text: {}", stats.residual_matches.len(), stats.residual_matches.join(", ")));
-                    }
-                    for w in &stats.warnings {
-                        msg.push_str(&format!(" — {w}"));
-                    }
-                    any_residual |= residual;
-                    // Niemand aus dem Projekt erkannt: meist fehlt die Person in der
-                    // Klasse oder ihr Name ist dort anders geschrieben.
-                    let missing = anonymize
-                        && !mentions_person(&stats.per_identifier, &scan_mapping)
-                        && mapping::output_stem(&stem, &scan_mapping) == stem;
-                    if missing {
-                        no_person += 1;
-                        msg = format!("{NO_PERSON_WARNING} {msg}");
-                    }
-                    let kind = if residual || missing || !stats.warnings.is_empty() { Msg::Warning } else { Msg::Success };
-                    self.push_result(kind, format!("{}  →  {}", file_name(f), rel_display(out, &out_dir)), msg);
-                }
-                Err(e) => {
-                    any_error = true;
-                    self.push_result(Msg::Error, file_name(f), format!("FEHLER: {e}"));
-                }
-            }
-            // Fuzzy-Scan: Tippfehler-Varianten von Namen in die Review-Liste
-            if let Ok(hits) = formats::scan_fuzzy(f, &scan_mapping) {
-                for hit in hits {
-                    self.review.push(ReviewItem { input: f.clone(), output: out.clone(), anonymize, hit, selected: true });
-                }
-            }
-        }
-        let kind = if any_error {
-            Status::Error
-        } else if any_residual || no_person > 0 || !self.review.is_empty() {
-            Status::Warning
-        } else {
-            Status::Success
-        };
-        let mut status = format!("Fertig: {} Dateien verarbeitet, {} unscharfe Treffer in Review.", files.len(), self.review.len());
-        if no_person > 0 {
-            status.push_str(&format!(" {no_person} ohne erkannte Person — bitte prüfen."));
-        }
-        self.set_status(kind, status);
-    }
-
-    // ------------------------------------------------------------ Review
-
-    fn ui_review(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::hover());
-            widgets::paint_icon(ui.painter(), Icon::Alert, Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), p.warning, 1.8);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                widgets::h2(ui, p, "Unscharfe Treffer — bitte prüfen");
-                widgets::lede(ui, p, "Unscharfe Treffer (Tippfehler), die das exakte Matching nicht fand. Ausgewählte werden übernommen und die Dateien neu verarbeitet.");
-            });
-        });
-        ui.add_space(8.0);
-        if self.review.is_empty() {
-            widgets::empty_state(ui, p, Icon::Search, "Keine offenen Treffer — nach einem Lauf erscheinen hier unscharfe Namens-Varianten.");
-            return;
-        }
-        let n_sel = self.review.iter().filter(|r| r.selected).count();
-        let n_all = self.review.len();
-        let mut apply = false;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            if Button::secondary("Alle auswählen").small().show(ui, p).clicked() {
-                for r in &mut self.review {
-                    r.selected = true;
-                }
-            }
-            if Button::secondary("Alle abwählen").small().show(ui, p).clicked() {
-                for r in &mut self.review {
-                    r.selected = false;
-                }
-            }
-            ui.label(RichText::new(format!("{n_sel} von {n_all} ausgewählt")).font(widgets::body(13.0)).color(p.muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                apply = Button::primary("Ausgewählte übernehmen").enabled(n_sel > 0).show(ui, p).clicked();
-            });
-        });
-        ui.add_space(8.0);
-
-        let cols = [
-            Col::fixed("", 40.0),
-            Col::flex("Fundstelle", 1.85),
-            Col::flex("Kontext", 1.9),
-            Col::flex("Treffer → Ersetzung", 1.35),
-            Col::fixed("Ähnlichkeit", 100.0).right(),
-        ];
-        widgets::table(ui, p, &cols, self.review.len(), |ui, r, c| {
-            let item = &mut self.review[r];
-            match c {
-                0 => {
-                    let label = format!("{} → {}", item.hit.matched, item.hit.replacement);
-                    widgets::checkbox(ui, p, &mut item.selected, &label);
-                }
-                1 => widgets::cell_wrap(ui, p, &item.hit.location),
-                2 => context_cell(ui, p, &item.hit.context, &item.hit.matched),
-                3 => {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(&item.hit.matched).font(widgets::body(14.0)).color(p.text));
-                        widgets::icon(ui, Icon::ArrowRight, p.muted);
-                        ui.label(RichText::new(&item.hit.replacement).font(widgets::semibold(14.0)).color(p.text));
-                    });
-                }
-                _ => widgets::cell(ui, p, format!("{:.0} %", item.hit.similarity * 100.0)),
-            }
-        });
-
-        if apply {
-            self.apply_review();
-        }
-    }
-
-    // ------------------------------------------------------------ Protokoll & Läufe
-
-    fn export_run(&mut self, vault: &ProjectVault) {
-        let Some(store) = self.store.clone() else { return };
-        let Some(root) = self.run_root.clone() else {
-            self.set_status(Status::Error, "Bitte Export-Oberordner wählen.");
-            return;
-        };
-        if self.run_files.is_empty() {
-            self.set_status(Status::Error, "Bitte Prüfungen für den Lauf auswählen.");
-            return;
-        }
-        let label = if self.run_label.trim().is_empty() { "Lauf" } else { self.run_label.trim() };
-        match runs::export_anonymized(&store, vault.id, label, &self.run_files, &root) {
-            Ok((rec, folder)) => {
-                let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
-                let tokens: Vec<String> = rec.entries.iter().flat_map(|e| e.replaced_tokens.clone()).collect();
-                let residuals = rec.entries.iter().any(|e| !e.residuals.is_empty());
-                // Einträge, in denen kein Personen-Pseudonym eingesetzt wurde
-                let person_tokens: Vec<String> = mapping::person_mapping(vault, true).into_iter().map(|(_, v)| v).collect();
-                let no_person: Vec<&runs::RunEntry> = rec
-                    .entries
-                    .iter()
-                    .filter(|e| !e.replaced_tokens.iter().any(|t| person_tokens.contains(t)))
-                    .collect();
-                for e in &no_person {
-                    self.push_result(Msg::Warning, format!("{}  →  {}", e.source, e.output), NO_PERSON_WARNING.to_string());
-                }
-                for e in rec.entries.iter().filter(|e| !e.warnings.is_empty()) {
-                    self.push_result(Msg::Warning, format!("{}  →  {}", e.source, e.output), e.warnings.join(" — "));
-                }
-                self.push_result(
-                    if residuals || !no_person.is_empty() { Msg::Warning } else { Msg::Success },
-                    format!("Lauf ‹{}› exportiert", rec.label),
-                    format!(
-                        "{} Dateien, {} Ersetzungen  →  {} · Tokens: {}",
-                        rec.entries.len(),
-                        total,
-                        widgets::display_path(&folder),
-                        tokens.join(", ")
-                    ),
-                );
-                let mut status = format!("Lauf ‹{}› exportiert — {} Dateien, {} Ersetzungen", rec.label, rec.entries.len(), total);
-                if !no_person.is_empty() {
-                    status.push_str(&format!(", {} ohne erkannte Person — bitte prüfen", no_person.len()));
-                }
-                self.set_status(if no_person.is_empty() { Status::Success } else { Status::Warning }, status);
-                // Fuzzy-Review für die Lauf-Dateien
-                let mapping = mapping::person_mapping(vault, true);
-                for (f, entry) in self.run_files.clone().into_iter().zip(&rec.entries) {
-                    if let Ok(hits) = formats::scan_fuzzy(&f, &mapping) {
-                        for hit in hits {
-                            let output = folder.join(&entry.output);
-                            self.review.push(ReviewItem { input: f.clone(), output, anonymize: true, hit, selected: true });
-                        }
-                    }
-                }
-            }
-            Err(e) => self.set_status(Status::Error, format!("Export fehlgeschlagen: {e}")),
-        }
-    }
-
-    fn deanon_run(&mut self, vault: &ProjectVault) {
-        let Some(store) = self.store.clone() else { return };
-        let Some(folder) = self.deanon_folder.clone() else {
-            self.set_status(Status::Error, "Bitte Lauf-Ordner wählen.");
-            return;
-        };
-        let Some(out_dir) = self.out_dir_deanon.clone() else {
-            self.set_status(Status::Error, "Bitte Zielordner wählen.");
-            return;
-        };
-        let label = if self.run_label.trim().is_empty() { "Lauf zurück" } else { self.run_label.trim() };
-        match runs::deanonymize_folder(&store, vault.id, label, &folder, &out_dir) {
-            Ok((rec, out_folder)) => {
-                let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
-                self.push_result(
-                    Msg::Success,
-                    format!("Lauf ‹{}› {}", rec.label, rec.direction.as_str()),
-                    format!(
-                        "{} Dateien, {} Ersetzungen aus {}  →  {}",
-                        rec.entries.len(),
-                        total,
-                        widgets::display_path(&folder),
-                        widgets::display_path(&out_folder)
-                    ),
-                );
-                self.set_status(Status::Success, "De-Anonymisierung fertig — Lauf im Protokoll.");
-            }
-            Err(e) => self.set_status(Status::Error, format!("De-Anonymisierung fehlgeschlagen: {e}")),
-        }
-    }
-
+impl App {
     fn ui_log(&mut self, ui: &mut Ui, p: &Palette) {
         ui.spacing_mut().item_spacing.y = 2.0;
         widgets::h2(ui, p, "Nur Pseudonyme, nie Klarnamen");
@@ -1750,51 +910,6 @@ impl App {
             });
         }
     }
-
-    fn apply_review(&mut self) {
-        let Some(vault) = self.vault.clone() else {
-            self.set_status(Status::Error, "Kein Projekt ausgewählt.");
-            return;
-        };
-        // bestätigte Treffer pro Datei gruppieren
-        let mut groups: HashMap<(PathBuf, PathBuf, bool), Vec<(String, String)>> = Default::default();
-        for item in &self.review {
-            if item.selected {
-                groups
-                    .entry((item.input.clone(), item.output.clone(), item.anonymize))
-                    .or_default()
-                    .push((item.hit.matched.clone(), item.hit.replacement.clone()));
-            }
-        }
-        if groups.is_empty() {
-            self.set_status(Status::Neutral, "Nichts ausgewählt.");
-            return;
-        }
-        let mut applied = 0usize;
-        for ((input, out, anonymize), extra) in groups {
-            let mut mapping = if anonymize {
-                mapping::anonymize_mapping(&vault)
-            } else {
-                mapping::deanonymize_mapping(&vault)
-            };
-            mapping.extend(extra);
-            let result = formats::process_file(&input, &out, &mapping)
-                .map(|s| format!("{} Ersetzungen gesamt", s.replacements))
-                .map_err(|e| e.to_string());
-            match result {
-                Ok(msg) => self.push_result(
-                    Msg::Success,
-                    format!("{}  →  {}", file_name(&input), file_name(&out)),
-                    format!("Review angewendet: {msg}"),
-                ),
-                Err(e) => self.push_result(Msg::Error, file_name(&input), format!("FEHLER: {e}")),
-            }
-            applied += 1;
-        }
-        // übernommene Treffer aus der Review-Liste entfernen
-        self.review.retain(|r| !r.selected);
-        self.set_status(Status::Success, format!("Review übernommen: {applied} Dateien neu verarbeitet."));
-    }
 }
 
 // ---------------------------------------------------------------- Helfer
@@ -1865,32 +980,6 @@ fn take_person(first: &mut String, last: &mut String, email: &mut String, matr: 
     Some(person)
 }
 
-/// Zwei Karten nebeneinander, gleich hoch (Höhe aus dem vorigen Frame).
-/// Die Closures bekommen die Mindest-Inhaltshöhe und liefern ihre natürliche Höhe zurück.
-fn card_row(ui: &mut Ui, key: &str, left: impl FnOnce(&mut Ui, f32) -> f32, right: impl FnOnce(&mut Ui, f32) -> f32) {
-    let id = ui.id().with(key);
-    let prev: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    let gap = 16.0;
-    let col_w = ((ui.available_width() - gap) / 2.0).floor();
-    let mut heights = (0.0_f32, 0.0_f32);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(col_w);
-            heights.0 = left(ui, prev);
-        });
-        ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(col_w);
-            heights.1 = right(ui, prev);
-        });
-    });
-    let now = heights.0.max(heights.1);
-    if (now - prev).abs() > 0.5 {
-        ui.data_mut(|d| d.insert_temp(id, now));
-        ui.ctx().request_repaint();
-    }
-}
-
 /// Alle unterstützten Dateien in `dir` samt Unterordnern, sortiert, und die
 /// übrigen (für die Meldung «übersprungen»). Versteckte Einträge, Office-
 /// Sperrdateien (`~$…`) und Symlinks fallen still weg, ebenso die Ordner in
@@ -1926,19 +1015,6 @@ fn collect_documents(dir: &Path, skip: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf
     (out, skipped)
 }
 
-/// Ausgabepfad relativ zum Zielordner (zeigt Unterordner mit an).
-fn rel_display(path: &Path, base: &Path) -> String {
-    path.strip_prefix(base).map_or_else(|_| file_name(path), |r| r.to_string_lossy().to_string())
-}
-
-fn add_unique(files: &mut Vec<PathBuf>, new: impl IntoIterator<Item = PathBuf>) {
-    for f in new {
-        if !files.contains(&f) {
-            files.push(f);
-        }
-    }
-}
-
 /// Datei-Dialog, der im nächstgelegenen existierenden Ordner von `start` öffnet.
 fn dialog_at(start: Option<&Path>) -> rfd::FileDialog {
     let dialog = rfd::FileDialog::new();
@@ -1946,11 +1022,6 @@ fn dialog_at(start: Option<&Path>) -> rfd::FileDialog {
         Some(dir) => dialog.set_directory(dir),
         None => dialog,
     }
-}
-
-/// Kommen Datei-Drops an? winit 0.30 liefert unter Wayland keine.
-fn drops_supported() -> bool {
-    !(cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
 /// Pfade, die in diesem Frame per Drag & Drop oder Strg+V ankamen.
@@ -2021,160 +1092,13 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Karte unter dem Mauszeiger (0–3), sonst Karte 1 (Anonymisieren).
-fn drop_target(cards: &[Option<Rect>], pointer: Option<egui::Pos2>) -> usize {
-    pointer
-        .and_then(|pos| cards.iter().position(|r| r.is_some_and(|r| r.contains(pos))))
-        .unwrap_or(0)
-}
-
-/// Zeile «Projektordner» über den Karten. Rückgabe: neuer Wert, falls geändert
-/// (Some(None) = entfernt).
-fn project_folder_row(ui: &mut Ui, p: &Palette, folder: Option<&Path>) -> Option<Option<PathBuf>> {
-    let mut changed = None;
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        match folder {
-            Some(dir) => {
-                widgets::field_label(ui, p, "Projektordner");
-                // Platz für die beiden Buttons rechts lassen
-                let path_w = (ui.available_width() - 210.0).max(80.0);
-                ui.allocate_ui_with_layout(vec2(path_w, 28.0), Layout::left_to_right(Align::Center), |ui| {
-                    widgets::path_line(ui, p, Icon::Folder, &widgets::display_path(dir));
-                });
-                if Button::secondary("Ändern…").small().show(ui, p).clicked() {
-                    if let Some(picked) = dialog_at(Some(dir)).pick_folder() {
-                        changed = Some(Some(picked));
-                    }
-                }
-                if Button::secondary("Entfernen").small().show(ui, p).clicked() {
-                    changed = Some(None);
-                }
-            }
-            None => {
-                if Button::secondary("Projektordner festlegen…").icon(Icon::Folder).small().show(ui, p).clicked() {
-                    if let Some(picked) = rfd::FileDialog::new().pick_folder() {
-                        changed = Some(Some(picked));
-                    }
-                }
-                widgets::muted(ui, p, "Dialoge starten dann dort, die Ergebnisse landen im Unterordner «Nema».");
-            }
-        }
-    });
-    changed
-}
-
-/// Datei-Picker einer Karte: Dateien (Mehrfachauswahl) oder ganzer Ordner,
-/// «Einfügen» (kopierte Dateien), «Liste leeren», die ersten Dateien als Mono-Pfade.
-/// Dialoge starten in `start`. Rückgabe: «Einfügen» geklickt.
-fn file_picker(ui: &mut Ui, p: &Palette, label: &str, files: &mut Vec<PathBuf>, start: Option<&Path>, skip: &[PathBuf]) -> bool {
-    let mut paste = false;
-    // Hinweis zum zuletzt gewählten Ordner («leer», «übersprungen: …»), bis zur nächsten Auswahl
-    let note_id = ui.id().with("folder-note");
-    let mut note: String = ui.data(|d| d.get_temp(note_id)).unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
-        if Button::secondary(label).icon(Icon::File).show(ui, p).clicked() {
-            if let Some(picked) = dialog_at(start).add_filter("Unterstützte Dateien", &formats::supported_extensions()).pick_files() {
-                add_unique(files, picked);
-                note.clear();
-            }
-        }
-        paste = paste_button(ui, p);
-        ui.end_row();
-        if Button::secondary("Ganzer Ordner…").icon(Icon::Folder).show(ui, p).clicked() {
-            if let Some(dir) = dialog_at(start).pick_folder() {
-                let (found, skipped) = collect_documents(&dir, skip);
-                note = match (found.is_empty(), formats::summarize_skipped(&skipped)) {
-                    (true, None) => "Im gewählten Ordner liegen keine unterstützten Dateien.".into(),
-                    (true, Some(s)) => format!("Im gewählten Ordner liegen keine unterstützten Dateien. Übersprungen: {s}."),
-                    (false, Some(s)) => format!("Übersprungen: {s}."),
-                    (false, None) => String::new(),
-                };
-                add_unique(files, found);
-            }
-        }
-        if Button::secondary("Liste leeren").small().enabled(!files.is_empty()).show(ui, p).clicked() {
-            files.clear();
-            note.clear();
-        }
-    });
-    if !note.is_empty() {
-        widgets::muted(ui, p, &note);
-    }
-    ui.data_mut(|d| d.insert_temp(note_id, note));
-    if files.is_empty() {
-        let hint = if drops_supported() {
-            "Noch keine Dateien (Word, PDF, Excel, PowerPoint, Text, ZIP …) — oder hierher ziehen bzw. im Dateimanager kopieren und «Einfügen» klicken"
-        } else {
-            "Noch keine Dateien (Word, PDF, Excel, PowerPoint, Text, ZIP …) — oder im Dateimanager kopieren (Strg+C) und «Einfügen» klicken"
-        };
-        widgets::muted(ui, p, hint);
-    } else {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let shown = files.len().min(2);
-            for f in &files[..shown] {
-                widgets::path_line(ui, p, Icon::File, &widgets::display_path(f));
-            }
-            if files.len() > shown {
-                let rest = files.len() - shown;
-                let total = files.len();
-                widgets::muted(ui, p, if rest == 1 { format!("und 1 weitere Datei ({total} insgesamt)") } else { format!("und {rest} weitere Dateien ({total} insgesamt)") });
-            }
-        });
-    }
-    ui.add_space(4.0);
-    paste
-}
-
 /// Button «Einfügen»: übernimmt im Dateimanager kopierte Dateien/Ordner.
 fn paste_button(ui: &mut Ui, p: &Palette) -> bool {
     Button::secondary("Einfügen")
+        .small()
         .show(ui, p)
         .on_hover_text("Im Dateimanager kopierte Dateien oder Ordner übernehmen (dort Strg+C)")
         .clicked()
-}
-
-/// Lauf-Ordner wählen oder einfügen (Karte 4). Rückgabe: «Einfügen» geklickt.
-fn run_folder_picker(ui: &mut Ui, p: &Palette, dir: &mut Option<PathBuf>, start: Option<&Path>) -> bool {
-    let mut paste = false;
-    ui.horizontal_wrapped(|ui| {
-        if Button::secondary("Lauf-Ordner wählen…").icon(Icon::Folder).show(ui, p).clicked() {
-            if let Some(picked) = dialog_at(dir.as_deref().or(start)).pick_folder() {
-                *dir = Some(picked);
-            }
-        }
-        paste = paste_button(ui, p);
-    });
-    match dir {
-        Some(d) => widgets::path_line(ui, p, Icon::Folder, &widgets::display_path(d)),
-        None => widgets::muted(ui, p, "Noch kein Ordner gewählt"),
-    }
-    ui.add_space(4.0);
-    paste
-}
-
-/// Ordner-Picker einer Karte: Button + gewählter Pfad (Mono, mittig gekürzt).
-/// Der Dialog startet beim gewählten Ordner, sonst in `start`.
-fn folder_picker(ui: &mut Ui, p: &Palette, label: &str, dir: &mut Option<PathBuf>, start: Option<&Path>) {
-    if Button::secondary(label).icon(Icon::Folder).show(ui, p).clicked() {
-        if let Some(picked) = dialog_at(dir.as_deref().or(start)).pick_folder() {
-            *dir = Some(picked);
-        }
-    }
-    match dir {
-        Some(d) => widgets::path_line(ui, p, Icon::Folder, &widgets::display_path(d)),
-        None => widgets::muted(ui, p, "Noch kein Ordner gewählt"),
-    }
-    ui.add_space(4.0);
-}
-
-/// Hauptaktion einer Karte, rechtsbündig; nur aktiv, wenn die Eingaben vollständig sind.
-fn card_action(ui: &mut Ui, p: &Palette, label: &str, ready: bool) -> bool {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-        Button::primary(label).enabled(ready).show(ui, p).clicked()
-    })
-    .inner
 }
 
 /// Kontext in Mono, der Treffer hervorgehoben (`.nm-mark`).
@@ -2209,43 +1133,12 @@ fn context_cell(ui: &mut Ui, p: &Palette, context: &str, matched: &str) {
 
 const NO_PERSON_WARNING: &str = "ACHTUNG: keine Person aus dem Projekt erkannt — fehlt sie in der Klassenliste oder ist ihr Name dort anders geschrieben? Datei nicht weitergeben, bevor das geklärt ist.";
 
-/// Wurde mindestens ein Personen-Bezeichner ersetzt? (Begriffe wie der
-/// Klassenname zählen nicht.)
-fn mentions_person(per_identifier: &HashMap<String, usize>, person_mapping: &[(String, String)]) -> bool {
-    per_identifier
-        .iter()
-        .any(|(k, n)| *n > 0 && person_mapping.iter().any(|(pk, _)| pk.to_lowercase() == k.to_lowercase()))
-}
-
-fn fmt_per_identifier(map: &HashMap<String, usize>) -> String {
-    let mut entries: Vec<_> = map.iter().collect();
-    entries.sort();
-    entries
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod shots;
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_documents, drop_target, mentions_person, paths_from_clipboard, percent_decode};
-    use eframe::egui::{pos2, Rect};
-    use std::collections::HashMap;
-
-    #[test]
-    fn mentions_person_ignores_terms() {
-        let persons = vec![("Anna Müller".to_string(), "Leo Roth".to_string()), ("Müller".to_string(), "Roth".to_string())];
-        let only_term: HashMap<String, usize> = [("inf 24a".to_string(), 2)].into();
-        assert!(!mentions_person(&only_term, &persons));
-        let person: HashMap<String, usize> = [("müller".to_string(), 1)].into();
-        assert!(mentions_person(&person, &persons));
-        let zero: HashMap<String, usize> = [("müller".to_string(), 0)].into();
-        assert!(!mentions_person(&zero, &persons));
-    }
+    use super::{collect_documents, paths_from_clipboard, percent_decode};
 
     #[test]
     fn collect_documents_walks_subfolders_and_filters() {
@@ -2299,19 +1192,5 @@ mod tests {
             .map(|f| if f.is_dir() { "Ordner".into() } else { f.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default() })
             .collect();
         println!("ZWISCHENABLAGE: {} Einträge: {exts:?}", files.len());
-    }
-
-    #[test]
-    fn drop_goes_to_card_under_pointer() {
-        let cards = [
-            Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0))),
-            Some(Rect::from_min_max(pos2(116.0, 0.0), pos2(216.0, 100.0))),
-            None,
-            Some(Rect::from_min_max(pos2(116.0, 116.0), pos2(216.0, 216.0))),
-        ];
-        assert_eq!(drop_target(&cards, Some(pos2(150.0, 50.0))), 1);
-        assert_eq!(drop_target(&cards, Some(pos2(150.0, 150.0))), 3);
-        assert_eq!(drop_target(&cards, Some(pos2(108.0, 50.0))), 0, "Lücke → Karte 1");
-        assert_eq!(drop_target(&cards, None), 0);
     }
 }

@@ -20,7 +20,7 @@ holst du danach zurück, und Nema setzt die echten Namen wieder ein.
 
 Die App sendet selbst nichts ins Internet. Was du der KI gibst, entscheidest du.
 
-![Tab Personen: Klassen eines Projekts und die Pseudonyme der Lernenden](docs/screenshots/personen-hell.png)
+![Projektseite: Klassen wählen, anonymisieren, Namen zurückholen](docs/screenshots/projekt-hell.png)
 
 ## Testversion: bitte beachten
 
@@ -56,25 +56,39 @@ Die App ist noch nicht signiert, darum warnen Windows und macOS beim ersten Star
 
 ## Erste Schritte
 
+Ein Projekt ist ein Ordner auf deinem Gerät, z. B. der Ordner einer Prüfung mit den
+Abgaben. Nema liest die Prüfungen dort ein und legt alles, was es erzeugt, im
+Unterordner `Nema` ab:
+
+```
+Klassenarbeit 2026/          ← dein Ordner mit den Prüfungen (bleibt unverändert)
+  Nema/
+    Für die KI/…             ← anonymisierte Exporte, je Lauf ein Ordner
+    Von der KI zurück/       ← hier legst du die bewerteten Dateien ab
+    Mit Namen/…              ← die Ergebnisse mit echten Namen
+```
+
 1. **Tresor anlegen.** Beim ersten Start wählst du, ob der Tresor über den
    Schlüsselbund deines Betriebssystems entsperrt wird, und setzt ein Backup-Passwort.
-2. **Klasse erfassen** (Tab *Klassen*). Klasse anlegen, Namensliste importieren
-   (CSV oder TXT, z. B. `Nachname;Vorname;E-Mail`) oder Lernende einzeln eintragen.
-   Das machst du einmal pro Klasse.
-3. **Projekt anlegen** (links unten), z. B. ein Modul oder eine Prüfung. Im Tab
-   *Personen* klickst du die Klassen an, die dazugehören.
-4. **Anonymisieren** (Tab *Anonymisieren*, Karte 3 «Lauf exportieren»). Prüfungen
-   wählen, Zielordner wählen, exportieren. Der Ordner enthält nur noch Pseudonyme.
-   Im Tab *Review* prüfst du mögliche Tippfehler-Varianten von Namen.
-5. **Bewerten lassen.** Den Export-Ordner gibst du der KI deiner Wahl.
-6. **Zurückholen** (Karte 4 «Lauf-Ordner de-anonymisieren»). Ordner mit den
-   bewerteten Dateien wählen, Zielordner wählen: die echten Namen stehen wieder drin.
+2. **Klasse erfassen** (links *Klassen & Begriffe*). Klasse anlegen, Namensliste
+   importieren (CSV oder TXT, z. B. `Nachname;Vorname;E-Mail`) oder Lernende einzeln
+   eintragen. Das machst du einmal pro Klasse.
+3. **Neues Projekt…** (links) und den Ordner mit den Prüfungen wählen. Danach führt
+   die Projektseite durch drei Schritte:
+   1. **Wer kommt vor?** Die Klassen anklicken, die dazugehören.
+   2. **Für die KI anonymisieren.** Die Prüfungen aus dem Ordner sind schon
+      ausgewählt, ein Klick exportiert sie nach `Nema/Für die KI`. Mögliche
+      Tippfehler-Varianten von Namen erscheinen direkt darunter zum Prüfen.
+      Den Export-Ordner gibst du der KI deiner Wahl.
+   3. **Namen zurückholen.** Die bewerteten Dateien nach `Nema/Von der KI zurück`
+      legen (oder ins Fenster ziehen), «Namen einsetzen»: das Ergebnis liegt in
+      `Nema/Mit Namen`.
 
-| Klassen verwalten | Anonymisieren |
+| Neues Projekt | Nach dem Export |
 |---|---|
-| ![Tab Klassen](docs/screenshots/klassen-hell.png) | ![Tab Anonymisieren](docs/screenshots/anonymisieren-hell.png) |
+| ![Projektseite mit den drei Schritten](docs/screenshots/projekt-hell.png) | ![Export mit Tippfehler-Prüfung](docs/screenshots/export-hell.png) |
 
-![Tab Review im dunklen Design: unscharfe Treffer prüfen](docs/screenshots/review-dunkel.png)
+![Klassen & Begriffe im dunklen Design](docs/screenshots/klassen-dunkel.png)
 
 ## Was ersetzt wird
 
@@ -83,7 +97,7 @@ Die App ist noch nicht signiert, darum warnen Windows und macOS beim ersten Star
 - **Nur ganze Wörter:** «Tim» wird nicht in «Optimierung» ersetzt. Ein Genitiv-s
   gehört dazu («Annas Lösung»).
 - **Klassennamen** der Klassen eines Projekts (ab 4 Zeichen) und **eigene Begriffe**
-  wie Schulname, Ort oder Lehrperson (Tab *Klassen*, unten).
+  wie Schulname, Ort oder Lehrperson (*Klassen & Begriffe*, unten).
 - **Dateinamen:** aus `Müller_Anna.docx` wird z. B. `Lang_Max_anonym.docx`.
   Der Export-Ordner bekommt einen neutralen Namen. Unterordner (z. B. ein Ordner pro
   Abgabe) werden mit übersetzten Namen nachgebildet, damit sich zwei `Abgabe.docx`

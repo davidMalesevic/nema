@@ -40,7 +40,6 @@ pub enum Icon {
     ArrowLeft,
     Folder,
     File,
-    Search,
     Plus,
     UserPlus,
 }
@@ -124,10 +123,6 @@ pub fn paint_icon(painter: &Painter, kind: Icon, rect: Rect, color: Color32, wid
         Icon::File => {
             closed(&[(3.6, 1.8), (9.6, 1.8), (12.6, 4.8), (12.6, 14.2), (3.6, 14.2)]);
             line(&[(9.6, 1.8), (9.6, 4.8), (12.6, 4.8)]);
-        }
-        Icon::Search => {
-            painter.circle_stroke(pt(7.0, 7.0), 4.4 * s, st);
-            line(&[(10.3, 10.3), (13.8, 13.8)]);
         }
         Icon::Plus => {
             line(&[(8.0, 3.2), (8.0, 12.8)]);
@@ -381,16 +376,30 @@ impl<'a> Button<'a> {
 
 /// Link-artiger Danger-Button in Tabellen («löschen»), 20 px hoch.
 pub fn link_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), medium(14.0), p.danger_text);
+    link_impl(ui, p, label, p.danger_text, p.danger_bg)
+}
+
+/// Neutraler Text-Link (z.B. «alle», «Klassen verwalten»).
+pub fn text_link(ui: &mut Ui, p: &Palette, label: &str) -> Response {
+    link_impl(ui, p, label, p.text, p.hover)
+}
+
+fn link_impl(ui: &mut Ui, p: &Palette, label: &str, color: Color32, hover_bg: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), medium(14.0), color);
     // Höhe = Textzeile, damit die Grundlinie zu den Nachbarzellen passt.
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let t = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), HOVER_SECONDS);
     let bg = rect.expand2(vec2(6.0, 3.0));
     if t > 0.0 {
-        ui.painter().rect_filled(bg, CornerRadius::same(RADIUS_SM), p.danger_bg.gamma_multiply(t));
+        ui.painter().rect_filled(bg, CornerRadius::same(RADIUS_SM), hover_bg.gamma_multiply(t));
     }
-    ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, p.danger_text);
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(rect.left(), y), galley, color);
+    if color == p.text {
+        // neutrale Links unterstreichen, damit sie als Link erkennbar sind
+        ui.painter().hline(rect.x_range(), rect.bottom() + 1.0, Stroke::new(1.0_f32, p.border_input));
+    }
     if resp.has_focus() {
         focus_ring(ui, p, bg, RADIUS_SM);
     }
@@ -491,41 +500,39 @@ pub fn checkbox(ui: &mut Ui, p: &Palette, checked: &mut bool, label: &str) -> Re
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-// ---------------------------------------------------------------- Tabs, Badge, Pill
-
-/// Tab (44 px hoch): aktiv SemiBold mit 3-px-Unterstreichung in Orange, optional Badge.
-pub fn tab(ui: &mut Ui, p: &Palette, selected: bool, label: &str, badge: Option<usize>) -> Response {
-    // Breite immer mit SemiBold messen, damit die Leiste beim Wechsel nicht springt.
-    let wide = ui.painter().layout_no_wrap(label.to_owned(), semibold(15.0), p.text);
-    let badge_galley = badge.map(|n| ui.painter().layout_no_wrap(n.to_string(), semibold(12.0), p.on_accent));
-    let badge_w = badge_galley.as_ref().map(|g| (g.size().x + 12.0).max(20.0));
-    let w = wide.size().x + badge_w.map_or(0.0, |b| 8.0 + b);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
-
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), HOVER_SECONDS);
-    let galley = if selected {
-        wide
+/// Checkbox mit sichtbarem Text (ganze Zeile klickbar), Text in Mono, gekürzt.
+pub fn checkbox_row(ui: &mut Ui, p: &Palette, checked: &mut bool, label: &str) -> Response {
+    let w = ui.available_width();
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    let on = *checked;
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.expand2(vec2(4.0, 0.0)), CornerRadius::same(RADIUS_SM), p.hover);
+    }
+    let b = Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), Vec2::splat(16.0));
+    let r = CornerRadius::same(RADIUS_SM);
+    if on {
+        ui.painter().rect_filled(b, r, p.primary);
+        paint_icon(ui.painter(), Icon::Check, b.shrink(1.5), p.on_primary, 1.8);
     } else {
-        ui.painter().layout_no_wrap(label.to_owned(), medium(15.0), mix(p.muted, p.text, t))
-    };
-    let color = if selected { p.text } else { mix(p.muted, p.text, t) };
-    ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
-
-    if let (Some(g), Some(bw)) = (badge_galley, badge_w) {
-        let b = Rect::from_min_size(pos2(rect.right() - bw, rect.center().y - 10.0), vec2(bw, 20.0));
-        ui.painter().rect_filled(b, CornerRadius::same(10), p.accent);
-        ui.painter().galley(b.center() - g.size() / 2.0, g, p.on_accent);
+        ui.painter().rect(b, r, p.surface, Stroke::new(1.0_f32, p.border_input), StrokeKind::Inside);
     }
-    if selected {
-        let bar = Rect::from_min_max(pos2(rect.left() - 4.0, rect.bottom() - 3.0), pos2(rect.right() + 4.0, rect.bottom()));
-        ui.painter().rect_filled(bar, CornerRadius::ZERO, p.accent);
-    }
+    let color = if on { p.text } else { p.muted };
+    let font = mono(13.0);
+    let shown = elide_middle(ui.painter(), label, &font, w - 32.0);
+    let g = ui.painter().layout_no_wrap(shown, font, color);
+    ui.painter().galley(pos2(rect.left() + 28.0, rect.center().y - g.size().y / 2.0), g, color);
     if resp.has_focus() {
-        focus_ring(ui, p, rect.shrink2(vec2(-6.0, 8.0)), RADIUS_SM);
+        focus_ring(ui, p, b, RADIUS_SM);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
+
+// ---------------------------------------------------------------- Chip, Pill
 
 /// Auswahl-Chip (32 px, Pill): z.B. Klassen. `check` zeigt bei Auswahl ein Häkchen.
 pub fn chip(ui: &mut Ui, p: &Palette, selected: bool, check: bool, label: &str) -> Response {
@@ -555,7 +562,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, selected: bool, check: bool, label: &str) 
 
 /// Tresor-Status-Pill: Schloss + «Lokal verschlüsselt · Modus».
 pub fn vault_pill(ui: &mut Ui, p: &Palette, mode_label: &str) {
-    let text = format!("Lokal verschlüsselt · {mode_label}");
+    let text = "Lokal verschlüsselt".to_string();
     let galley = ui.painter().layout_no_wrap(text.clone(), medium(13.0), p.text);
     let w = 12.0 + 16.0 + 6.0 + galley.size().x + 12.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
@@ -563,7 +570,7 @@ pub fn vault_pill(ui: &mut Ui, p: &Palette, mode_label: &str) {
     let ic = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 8.0), Vec2::splat(16.0));
     paint_icon(ui.painter(), Icon::Lock, ic, p.success_text, 1.6);
     ui.painter().galley(pos2(ic.right() + 6.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
-    resp.on_hover_text("Alle Namen bleiben lokal und verschlüsselt auf diesem Gerät.");
+    resp.on_hover_text(format!("Alle Namen bleiben lokal und verschlüsselt auf diesem Gerät. Entsperrt per {mode_label}."));
 }
 
 /// Kleines Tag («Empfohlen») bzw. Richtungs-Pill im Protokoll.
@@ -582,30 +589,25 @@ pub fn tag(ui: &mut Ui, p: &Palette, ic: Option<Icon>, text: &str) {
 
 // ---------------------------------------------------------------- Karten
 
-/// Nummerierte Sektions-Karte. `min_inner_h` gleicht die Höhe an die Nachbarkarte an;
-/// Rückgabe ist die natürliche Inhaltshöhe (für die nächste Runde).
+/// Nummerierte Schritt-Karte. Erledigte Schritte zeigen ein Häkchen statt der Nummer.
+/// Rückgabe: Rechteck der Karte (Ziel für Drag & Drop).
 #[allow(clippy::too_many_arguments)]
-pub fn section_card(
-    ui: &mut Ui,
-    p: &Palette,
-    mode: Mode,
-    num: u8,
-    title: &str,
-    sub: &str,
-    min_inner_h: f32,
-    add_contents: impl FnOnce(&mut Ui),
-) -> f32 {
+pub fn step_card(ui: &mut Ui, p: &Palette, mode: Mode, num: u8, done: bool, title: &str, sub: &str, add_contents: impl FnOnce(&mut Ui)) -> Rect {
     theme::card(p, mode)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let top = ui.cursor().top();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(24.0, 42.0), Sense::hover());
                 let c = pos2(rect.center().x, rect.top() + 14.0);
-                ui.painter().circle_filled(c, 12.0, p.primary);
-                let g = ui.painter().layout_no_wrap(num.to_string(), semibold(13.0), p.on_primary);
-                ui.painter().galley(c - g.size() / 2.0, g, p.on_primary);
+                if done {
+                    ui.painter().circle_filled(c, 12.0, p.success_text);
+                    paint_icon(ui.painter(), Icon::Check, Rect::from_center_size(c, Vec2::splat(14.0)), p.surface, 2.0);
+                } else {
+                    ui.painter().circle_filled(c, 12.0, p.primary);
+                    let g = ui.painter().layout_no_wrap(num.to_string(), semibold(13.0), p.on_primary);
+                    ui.painter().galley(c - g.size() / 2.0, g, p.on_primary);
+                }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(RichText::new(title).font(semibold(17.0)).color(p.text)).truncate());
@@ -614,14 +616,9 @@ pub fn section_card(
             });
             ui.add_space(4.0);
             add_contents(ui);
-            let natural = ui.min_rect().bottom() - top;
-            if min_inner_h > natural {
-                let left = ui.min_rect().left();
-                ui.expand_to_include_rect(Rect::from_min_max(pos2(left, top), pos2(left, top + min_inner_h)));
-            }
-            natural
         })
-        .inner
+        .response
+        .rect
 }
 
 // ---------------------------------------------------------------- Tabelle

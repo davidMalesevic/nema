@@ -160,6 +160,46 @@ pub fn deanonymize_folder(
     })
 }
 
+/// De-anonymisiert einzelne Dateien (z.B. per Drag & Drop) in einen neuen
+/// Unterordner von `out_dir` und loggt den Lauf.
+pub fn deanonymize_files(
+    store: &VaultStore,
+    project_id: Uuid,
+    label: &str,
+    files: &[PathBuf],
+    out_dir: &Path,
+) -> Result<(RunRecord, PathBuf), RunError> {
+    let vault = store.load_project(project_id).map_err(|_| RunError::ProjectNotFound)?;
+    let mapping = mapping::deanonymize_mapping(&vault);
+    // Für die Pfade im Protokoll: gemeinsamer Elternordner der Dateien.
+    let common = common_parent(files);
+    run_files(&RunParams {
+        store,
+        vault: &vault,
+        label,
+        files,
+        out_root: out_dir,
+        in_root: common.as_deref(),
+        mapping: &mapping,
+        direction: RunDirection::Deanonymize,
+        suffix: "_deanonym",
+    })
+}
+
+/// Längster gemeinsamer Elternordner aller Dateien.
+fn common_parent(files: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = files.iter().filter_map(|f| f.parent());
+    let mut common = iter.next()?.to_path_buf();
+    for p in iter {
+        while !p.starts_with(&common) {
+            if !common.pop() {
+                return None;
+            }
+        }
+    }
+    Some(common)
+}
+
 /// Alle unterstützten Dateien in `dir` samt Unterordnern, sortiert; versteckte
 /// Einträge und Office-Sperrdateien (`~$…`) ausgenommen.
 fn collect_supported(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -444,6 +484,24 @@ mod tests {
         assert!(rec2.entries.iter().all(|e| !e.source.contains("Müller") && !e.output.contains("Müller")), "{:?}", rec2.entries);
         assert!(rec2.entries.iter().any(|e| e.output == format!("{pseudo}_1_assignsubmission_file_/Abgabe_anonym_deanonym.md")));
         for d in [&dir, &work, &out_root, &back_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn deanonymize_single_files() {
+        let (dir, store, pid, pseudo) = setup();
+        let work = tmp("work");
+        std::fs::create_dir_all(work.join("a")).unwrap();
+        let f1 = work.join("a/bewertet.docx");
+        make_docx(&f1, &format!("Bewertung für {pseudo}"));
+        let out = tmp("back");
+        let (rec, folder) = deanonymize_files(&store, pid, "zurück", std::slice::from_ref(&f1), &out).unwrap();
+        assert_eq!(rec.direction, RunDirection::Deanonymize);
+        assert_eq!(rec.entries[0].source, "bewertet.docx");
+        assert!(read_docx_text(&folder.join("bewertet_deanonym.docx")).contains("Anna Müller"));
+        assert_eq!(common_parent(&[work.join("a/x"), work.join("b/y")]), Some(work.clone()));
+        for d in [&dir, &work, &out] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
