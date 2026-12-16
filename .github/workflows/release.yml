@@ -77,7 +77,7 @@ jobs:
           ls -la pdfium
 
       - name: Kern-Tests
-        run: cargo test --locked -p nema-core
+        run: cargo test --locked --no-fail-fast -p nema-core
 
       - name: Bauen
         run: cargo build --locked --release -p nema-app --target ${{ matrix.target }}

@@ -163,7 +163,8 @@ fn kontrolle_levels_names_and_encodings() {
     std::fs::write(root.join("d.bin"), utf16).unwrap();
     std::fs::write(root.join("e.txt"), "Muster für die Prüfung\nMatrikel 123456").unwrap();
     let found = check_folder(&root, &needles()).unwrap();
-    let at = |file: &str, loc: &str, level: Level| found.iter().any(|f| f.file.to_string_lossy() == file && f.location.contains(loc) && f.level == level);
+    // als Pfad vergleichen: unter Windows steht «Nina\a.txt»
+    let at = |file: &str, loc: &str, level: Level| found.iter().any(|f| f.file == std::path::Path::new(file) && f.location.contains(loc) && f.level == level);
     assert!(at("Nina", "Ordnername", Level::Fund), "{found:#?}");
     assert!(at("Nina/a.txt", "Zeile 1", Level::Verdacht), "{found:#?}");
     assert!(at("b.json", "", Level::Fund), "{found:#?}");
