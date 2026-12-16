@@ -169,6 +169,25 @@ fn png_texture(ctx: &egui::Context, name: &str, bytes: &'static [u8]) -> egui::T
     ctx.load_texture(name, egui::ImageData::Color(std::sync::Arc::new(img)), options)
 }
 
+/// Gespeicherte Schreibweisen einer Person als Links; Rückgabe: angeklickte
+/// (zum Entfernen).
+fn variants_cell(ui: &mut Ui, p: &Palette, person: &Person) -> Option<String> {
+    if person.variants.is_empty() {
+        widgets::cell(ui, p, "—");
+        return None;
+    }
+    let mut removed = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for v in &person.variants {
+            if widgets::text_link(ui, p, &format!("{} ×", v.text)).on_hover_text("Schreibweise entfernen").clicked() {
+                removed = Some(v.text.clone());
+            }
+        }
+    });
+    removed
+}
+
 fn file_name(f: &std::path::Path) -> String {
     f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.display().to_string())
 }

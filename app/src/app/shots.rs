@@ -29,6 +29,9 @@ fn demo_store(dir: &std::path::Path) -> VaultStore {
         let mut person = Person::new(first, last);
         person.emails.extend(mail.map(str::to_string));
         person.matriculation = matr.map(str::to_string);
+        if last == "Müller" {
+            person.add_variant("Müler", nema_core::person::NamePart::Last);
+        }
         v.persons.push(person);
     }
     // Klassen: die ersten beiden Personen gehören zur Klasse «INF 24a», Mara ist Einzelperson
@@ -223,7 +226,8 @@ fn ablauf_mit_projektordner() {
     let docs = tmp.join("Prüfungen M349");
     std::fs::create_dir_all(docs.join("Nema/Für die KI/alt")).unwrap();
     std::fs::write(docs.join("a.txt"), "Prüfung von Anna Müller\n").unwrap();
-    std::fs::write(docs.join("b.md"), "# Jonas Keller\n").unwrap();
+    // «Jonnas»: echter Tippfehler, damit das Review offen bleibt
+    std::fs::write(docs.join("b.md"), "# Jonas Keller, Mitarbeit Jonnas\n").unwrap();
     std::fs::write(docs.join("notiz.doc"), b"").unwrap();
     std::fs::write(docs.join("Nema/Für die KI/alt/x.txt"), "alt").unwrap();
 
@@ -257,8 +261,16 @@ fn ablauf_mit_projektordner() {
     assert!(export.starts_with(docs.join("Nema/Für die KI")), "{}", export.display());
     // Review offen (mögliche Tippfehler): Ordner bleibt zur Prüfung markiert
     let export_name = export.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(harness.state().review.as_ref().is_some_and(|r| !r.is_done()));
+    assert!(harness.state().review.as_ref().is_some_and(|r| !r.is_done()), "{:?}", harness.state().review.as_ref().map(|r| &r.items));
     assert!(export_name.starts_with(nema_core::runs::REVIEW_PREFIX), "{export_name}");
+    // Tippfehler ersetzen: Schreibweise wird bei der Person gemerkt, der Ordner freigegeben
+    harness.get_by_label("Ausgewählte ersetzen").click();
+    harness.run_steps(3);
+    let jonas = |app: &App| app.roster.classes.iter().flat_map(|c| c.persons.iter()).find(|p| p.last_name == "Keller").cloned().unwrap();
+    assert_eq!(jonas(harness.state()).variants.iter().map(|v| v.text.as_str()).collect::<Vec<_>>(), ["Jonnas"], "{}", harness.state().status);
+    assert!(harness.state().review.as_ref().is_some_and(|r| r.is_done()));
+    let export = harness.state().export_outcome.as_ref().unwrap().folder.clone();
+    assert!(!export.file_name().unwrap().to_string_lossy().starts_with(nema_core::runs::REVIEW_PREFIX));
     let vault = harness.state().vault.clone().unwrap();
     let anna = vault.code_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().to_string();
     let out: Vec<PathBuf> = std::fs::read_dir(&export).unwrap().map(|e| e.unwrap().path()).collect();

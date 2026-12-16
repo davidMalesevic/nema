@@ -207,12 +207,14 @@ impl App {
             let cols = [
                 Col::flex("Nachname", 1.1),
                 Col::flex("Vorname", 1.0),
-                Col::flex("E-Mail", 1.7),
-                Col::flex("Klasse", 1.0),
-                Col::flex("Code", 1.0),
+                Col::flex("E-Mail", 1.2),
+                Col::flex("Klasse", 0.8),
+                Col::flex("Code", 0.8),
+                Col::flex("Schreibweisen", 1.5),
                 Col::fixed("Aktion", 88.0).right(),
             ];
             let mut to_delete = None;
+            let mut drop_variant = None;
             widgets::table(ui, p, &cols, vault.persons.len(), |ui, r, c| {
                 let person = &vault.persons[r];
                 let class = vault.class_of(person.id, &self.roster);
@@ -227,6 +229,11 @@ impl App {
                         }
                     },
                     4 => widgets::cell_mono_line(ui, p, vault.code_for(person.id).unwrap_or("—").to_string()),
+                    5 => {
+                        if let Some(text) = super::variants_cell(ui, p, person) {
+                            drop_variant = Some((person.id, text));
+                        }
+                    }
                     _ => {
                         // Lernende einer Klasse werden über die Klasse verwaltet
                         if class.is_none() && widgets::link_button(ui, p, "löschen").clicked() {
@@ -235,6 +242,26 @@ impl App {
                     }
                 }
             });
+            if let Some((id, text)) = drop_variant {
+                // in der Klasse (sonst käme sie beim Abgleich zurück) und im Projekt
+                let mut in_roster = false;
+                for c in &mut self.roster.classes {
+                    for x in c.persons.iter_mut().filter(|x| x.id == id) {
+                        x.remove_variant(&text);
+                        in_roster = true;
+                    }
+                }
+                if in_roster {
+                    if let Err(e) = store.save_roster(&self.roster) {
+                        self.set_status(Status::Error, format!("Klassen speichern fehlgeschlagen: {e}"));
+                    }
+                }
+                if let Some(x) = vault.persons.iter_mut().find(|x| x.id == id) {
+                    x.remove_variant(&text);
+                }
+                dirty = true;
+                self.set_status(Status::Neutral, format!("Schreibweise «{text}» entfernt."));
+            }
             if let Some(id) = to_delete {
                 // Codes und frühere erfundene Namen bleiben für den Rückweg gespeichert
                 vault.persons.retain(|x| x.id != id);
@@ -471,7 +498,22 @@ impl App {
                 outcome.items.push(ResultItem { kind: Msg::Error, head: file_name(f), detail: format!("Nicht neu geschrieben: {err}") });
             }
         }
-        self.set_status(Status::Success, format!("Übernommen: {} Dateien neu geschrieben.", result.rewritten));
+        let mut status = format!("Übernommen: {} Dateien neu geschrieben.", result.rewritten);
+        // bestätigte Schreibweisen bei den Personen merken (Klasse und Projekt)
+        if let Some(store) = self.store.clone() {
+            match review.remember_variants(&store, vault.id) {
+                Ok(0) => {}
+                Ok(n) => {
+                    status.push_str(&format!(" {n} Schreibweise(n) für künftige Exporte gemerkt."));
+                    if let Ok(r) = store.load_roster() {
+                        self.roster = r;
+                    }
+                    self.vault = store.load_project(vault.id).ok().or(self.vault.take());
+                }
+                Err(e) => status.push_str(&format!(" Schreibweisen nicht gespeichert: {e}")),
+            }
+        }
+        self.set_status(Status::Success, status);
         self.recheck_review(&vault);
     }
 
@@ -836,6 +878,7 @@ fn review_view(ui: &mut Ui, p: &Palette, review: &mut nema_core::review::Review)
             }
         });
     });
+    widgets::checkbox(ui, p, &mut review.remember, "Ersetzte Tippfehler und Benutzernamen bei der Person merken und künftig ohne Rückfrage ersetzen");
     let cols = [
         Col::fixed("", 40.0),
         Col::fixed("Quelle", 130.0),

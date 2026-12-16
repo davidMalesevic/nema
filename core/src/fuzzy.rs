@@ -149,6 +149,8 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
 
     // trifft das exakte Matching die Stelle schon? (gecacht über alle Aufrufe)
     let exact = Matcher::cached(mapping, true).ok();
+    // Stellen, die das exakte Matching ersetzt (auch gespeicherte Schreibweisen)
+    let replaced = exact.as_ref().map(|m| m.find_all(text)).unwrap_or_default();
 
     for (ident, repl) in mapping.iter().filter(|(k, _)| !crate::mapping::is_control(k)) {
         let n = ident.split_whitespace().count();
@@ -177,6 +179,10 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
             if !word && exact.as_ref().is_some_and(|m| m.is_variant(ident, &cand)) {
                 continue;
             }
+            let (start, end) = (spans[w].0, spans[w + n - 1].1);
+            if !word && replaced.iter().any(|r| r.start <= start && r.end >= end) {
+                continue;
+            }
             if !seen.insert((w, id_lower.clone())) {
                 continue;
             }
@@ -200,7 +206,6 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
         .filter_map(|(k, v)| Some((k.strip_prefix(crate::mapping::USER_MARK)?.to_string(), v.clone())))
         .collect();
     if let (false, Ok(user_matcher)) = (users.is_empty(), Matcher::cached(&users, true)) {
-        let replaced = exact.as_ref().map(|m| m.find_all(text)).unwrap_or_default();
         for f in user_matcher.find_all(text) {
             if replaced.iter().any(|r| r.start < f.end && r.end > f.start) {
                 continue;

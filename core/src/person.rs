@@ -14,7 +14,36 @@ pub struct Person {
     pub matriculation: Option<String>,
     #[serde(default)]
     pub note: String,
+    /// Im Review bestätigte Schreibweisen (Tippfehler, Benutzernamen). Beim
+    /// Anonymisieren wie der Name selbst ersetzt; liegt wie alle Namen nur im
+    /// verschlüsselten Tresor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<Variant>,
 }
+
+/// Welchen Teil des Namens eine Schreibweise meint. Bestimmt den Code
+/// (`LE-K7M`, `-VN`, `-NN`, `-NNVN`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NamePart {
+    /// voller Name, Grundcode
+    Full,
+    /// «Nachname, Vorname»
+    LastFirst,
+    First,
+    Last,
+    /// Benutzername (`nmuster`), Grundcode
+    User,
+}
+
+/// Eine bestätigte andere Schreibweise eines Namens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Variant {
+    pub text: String,
+    pub part: NamePart,
+}
+
+/// Kürzeste gespeicherte Schreibweise
+pub const MIN_VARIANT_LEN: usize = 3;
 
 /// Namenszusätze, die nie einzeln, sondern nur im ganzen Namen ersetzt werden.
 pub const NAME_PARTICLES: &[&str] = &[
@@ -46,7 +75,29 @@ impl Person {
             emails: Vec::new(),
             matriculation: None,
             note: String::new(),
+            variants: Vec::new(),
         }
+    }
+
+    /// Schreibweise merken. Nein (false), wenn sie zu kurz ist, schon
+    /// gespeichert ist oder einer der Namen selbst ist.
+    pub fn add_variant(&mut self, text: &str, part: NamePart) -> bool {
+        let text = text.trim();
+        let key = crate::spelling::fold(text);
+        let own = [self.full_name(), self.last_first(), self.first_name.clone(), self.last_name.clone()];
+        if text.chars().count() < MIN_VARIANT_LEN
+            || own.iter().any(|n| crate::spelling::fold(n) == key)
+            || self.variants.iter().any(|v| crate::spelling::fold(&v.text) == key)
+        {
+            return false;
+        }
+        self.variants.push(Variant { text: text.to_string(), part });
+        true
+    }
+
+    /// Schreibweise entfernen.
+    pub fn remove_variant(&mut self, text: &str) {
+        self.variants.retain(|v| v.text != text);
     }
 
     pub fn full_name(&self) -> String {

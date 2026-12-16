@@ -282,6 +282,26 @@ fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
         .filter(|p| p.active && p.kind == Ambiguous)
         .map(|p| (fold(&p.original), p.code.as_str()))
         .collect();
+    // Gespeicherte Schreibweisen: nur wenn sie auf genau eine Person passen
+    // und keinem Namen gleichen; sonst bleiben sie fürs Review.
+    let mut variants: HashMap<String, Option<(String, String)>> = HashMap::new();
+    for person in &vault.persons {
+        for v in &person.variants {
+            let key = fold(&v.text);
+            let Some(code) = variant_code(vault, person.id, v.part) else { continue };
+            if map.contains_key(&key) || mn.contains_key(&key) {
+                continue;
+            }
+            variants
+                .entry(key)
+                .and_modify(|e| {
+                    if e.as_ref().is_some_and(|(_, c)| c != &code) {
+                        *e = None;
+                    }
+                })
+                .or_insert_with(|| Some((v.text.clone(), code)));
+        }
+    }
     let mut out: Vec<(String, String)> = map
         .into_iter()
         .filter_map(|(k, (_, orig, code, _))| {
@@ -293,8 +313,25 @@ fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
             }
         })
         .collect();
+    out.extend(variants.into_values().flatten());
     sort_longest_first(&mut out);
     out
+}
+
+/// Code für eine gespeicherte Schreibweise: der Code des Namensteils.
+fn variant_code(vault: &ProjectVault, person: Uuid, part: crate::person::NamePart) -> Option<String> {
+    use crate::person::NamePart;
+    let kind = match part {
+        NamePart::Full | NamePart::User => PlaceholderKind::Full,
+        NamePart::LastFirst => PlaceholderKind::LastFirst,
+        NamePart::First => PlaceholderKind::First,
+        NamePart::Last => PlaceholderKind::Last,
+    };
+    vault
+        .placeholders
+        .iter()
+        .find(|p| p.active && p.person_id == Some(person) && p.kind == kind)
+        .map(|p| p.code.clone())
 }
 
 /// Rückwärts-Mapping (De-Anonymisierung): alle je vergebenen Codes, auch

@@ -172,6 +172,13 @@ gelöst».
 - **Tippfehler** («Müler») ersetzt Nema nicht von selbst: Sie erscheinen im
   Review und werden erst nach deiner Bestätigung übernommen, auch in Datei-
   und Ordnernamen.
+- **Gespeicherte Schreibweisen:** Einen im Review ersetzten Tippfehler oder
+  Benutzernamen merkt sich Nema bei der Person (abschaltbar im Review). In
+  künftigen Exporten, auch in anderen Projekten derselben Klasse, wird er ohne
+  Rückfrage ersetzt. Die Schreibweisen stehen in der Personenliste und lassen
+  sich dort mit einem Klick entfernen. «Unbedenklich» und klein geschriebene
+  Wörter merkt sich Nema nicht. Passt eine Schreibweise auf zwei Personen,
+  ersetzt Nema sie nicht, sondern legt sie wieder vor.
 
 ### Code-Format: Anweisung für die KI
 

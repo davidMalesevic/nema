@@ -150,10 +150,12 @@ impl App {
             let cols = [
                 Col::flex("Nachname", 1.1),
                 Col::flex("Vorname", 1.0),
-                Col::flex("E-Mail", 1.9),
-                Col::flex("Matrikel", 1.0),
+                Col::flex("E-Mail", 1.6),
+                Col::flex("Matrikel", 0.9),
+                Col::flex("Schreibweisen", 1.2),
                 Col::fixed("Aktion", 88.0).right(),
             ];
+            let mut drop_variant = None;
             widgets::table(ui, p, &cols, class.persons.len(), |ui, r, c| {
                 let person = &class.persons[r];
                 match c {
@@ -161,6 +163,11 @@ impl App {
                     1 => widgets::cell(ui, p, &person.first_name),
                     2 => widgets::cell(ui, p, if person.emails.is_empty() { "—".to_string() } else { person.emails.join(", ") }),
                     3 => widgets::cell(ui, p, person.matriculation.clone().unwrap_or_else(|| "—".into())),
+                    4 => {
+                        if let Some(text) = super::variants_cell(ui, p, person) {
+                            drop_variant = Some((person.id, text));
+                        }
+                    }
                     _ => {
                         if widgets::link_button(ui, p, "löschen").clicked() {
                             to_delete = Some(person.id);
@@ -168,6 +175,14 @@ impl App {
                     }
                 }
             });
+            if let Some((id, text)) = drop_variant {
+                if let Some(person) = self.roster.class_mut(class.id).and_then(|c| c.persons.iter_mut().find(|x| x.id == id)) {
+                    person.remove_variant(&text);
+                }
+                if self.roster_changed() {
+                    self.set_status(Status::Neutral, format!("Schreibweise «{text}» entfernt. Sie wird künftig nicht mehr automatisch ersetzt."));
+                }
+            }
         }
         ui.add_space(8.0);
         let add = person_form(ui, p, mode, [&mut self.cf_last, &mut self.cf_first, &mut self.cf_email, &mut self.cf_matr]);

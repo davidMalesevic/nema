@@ -18,6 +18,7 @@
 
 use crate::audit::Finding;
 use crate::fuzzy::{FuzzyHit, Source};
+use crate::person::NamePart;
 use crate::project::ProjectVault;
 use crate::spelling::fold;
 use std::collections::HashMap;
@@ -91,6 +92,9 @@ pub struct Review {
     confirmed: HashMap<PathBuf, Vec<(String, String)>>,
     /// bestätigte Ersetzungen in Datei- und Ordnernamen (für alle Dateien)
     confirmed_names: Vec<(String, String)>,
+    /// Bestätigte Tippfehler und Benutzernamen für künftige Exporte bei der
+    /// Person speichern
+    pub remember: bool,
 }
 
 /// Ergebnis eines Durchgangs.
@@ -114,6 +118,7 @@ impl Review {
             items: Vec::new(),
             confirmed: HashMap::new(),
             confirmed_names: Vec::new(),
+            remember: true,
         };
         let mapping = crate::mapping::person_mapping(vault, true);
         let base = crate::formats::output_base(files);
@@ -188,7 +193,7 @@ impl Review {
 
     /// Review aus fertigen Einträgen (für Vorschaubilder und Tests der Oberfläche).
     pub fn from_items(folder: PathBuf, items: Vec<Item>) -> Self {
-        Review { folder, files: Vec::new(), outputs: Vec::new(), items, confirmed: HashMap::new(), confirmed_names: Vec::new() }
+        Review { folder, files: Vec::new(), outputs: Vec::new(), items, confirmed: HashMap::new(), confirmed_names: Vec::new(), remember: true }
     }
 
     /// Noch nicht entschiedene Einträge.
@@ -272,6 +277,72 @@ impl Review {
             }
         }
         result
+    }
+
+    /// Ersetzte Tippfehler und Benutzernamen als (Person, Schreibweise,
+    /// Namensteil). Nicht dabei: «unbedenklich», klein geschriebene Wörter,
+    /// Vorschläge mit MN-Code (mehrdeutig) und Teile von Namen.
+    pub fn learned(&self, vault: &ProjectVault) -> Vec<(uuid::Uuid, String, NamePart)> {
+        use crate::project::PlaceholderKind as K;
+        let mut out: Vec<(uuid::Uuid, String, NamePart)> = Vec::new();
+        for i in self.items.iter().filter(|i| i.decision == Decision::Replaced) {
+            let user = match i.source {
+                Source::Tippfehler => false,
+                Source::Benutzername => true,
+                _ => continue,
+            };
+            let Some(code) = &i.replacement else { continue };
+            let Some(p) = vault.placeholders.iter().find(|p| p.code.eq_ignore_ascii_case(code)) else { continue };
+            let Some(person) = p.person_id else { continue };
+            let part = match (&p.kind, user) {
+                (K::Full, true) => NamePart::User,
+                (K::Full, false) => NamePart::Full,
+                (K::LastFirst, _) => NamePart::LastFirst,
+                (K::First, _) => NamePart::First,
+                (K::Last, _) => NamePart::Last,
+                _ => continue,
+            };
+            let entry = (person, i.matched.trim().to_string(), part);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Bestätigte Schreibweisen bei den Personen speichern: in der
+    /// Klassenliste (gilt dann in allen Projekten) und im Projekt. Gibt die
+    /// Zahl neu gespeicherter Schreibweisen zurück. Nichts, wenn `remember` aus ist.
+    pub fn remember_variants(&self, store: &crate::store::VaultStore, project: uuid::Uuid) -> Result<usize, crate::store::StoreError> {
+        if !self.remember {
+            return Ok(0);
+        }
+        let mut vault = store.load_project(project)?;
+        let learned = self.learned(&vault);
+        if learned.is_empty() {
+            return Ok(0);
+        }
+        let mut roster = store.load_roster()?;
+        let (mut n, mut roster_changed) = (0, false);
+        for (id, text, part) in &learned {
+            for class in &mut roster.classes {
+                if let Some(p) = class.persons.iter_mut().find(|p| p.id == *id) {
+                    roster_changed |= p.add_variant(text, *part);
+                }
+            }
+            if let Some(p) = vault.persons.iter_mut().find(|p| p.id == *id) {
+                if p.add_variant(text, *part) {
+                    n += 1;
+                }
+            }
+        }
+        if roster_changed {
+            store.save_roster(&roster)?;
+        }
+        if n > 0 {
+            store.save_project(&vault)?;
+        }
+        Ok(n)
     }
 
     /// Schlusskontrolle des Export-Ordners erneut ausführen.
