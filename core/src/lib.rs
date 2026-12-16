@@ -29,8 +29,10 @@ pub mod roster;
 pub mod runs;
 pub(crate) mod spelling;
 pub mod store;
+pub(crate) mod tables;
 pub mod textfile;
 pub(crate) mod textview;
+pub mod words;
 
 pub use person::Person;
 pub use project::{ProjectMeta, ProjectVault, PseudonymAssignment};

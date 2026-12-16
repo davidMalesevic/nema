@@ -29,6 +29,57 @@ pub fn legacy_matriculation(person_id: Uuid) -> String {
     format!("PN-{n:08X}")
 }
 
+/// Erstes Zeichen eines Steuereintrags im Mapping. Steuereinträge sind keine
+/// Suchtexte (der Matcher überspringt sie), sondern Namenspaare einer Person:
+/// Schlüssel `\u{1}Vorname\u{1}Nachname`, Wert der Grundcode. Gebraucht für
+/// Dateinamen («Beispiel_Nina» → Grundcode) und Tabellenzeilen mit Vor- und
+/// Nachname in getrennten Spalten.
+pub const PAIR_MARK: char = '\u{1}';
+
+/// Ein Namenspaar aus dem Mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pair {
+    pub first: String,
+    pub last: String,
+    /// Grundcode, z.B. `LE-K7M`
+    pub base: String,
+}
+
+impl Pair {
+    pub fn first_code(&self) -> String {
+        format!("{}-VN", self.base)
+    }
+    pub fn last_code(&self) -> String {
+        format!("{}-NN", self.base)
+    }
+}
+
+/// Die Namenspaare im Mapping (siehe `PAIR_MARK`).
+pub fn pairs(mapping: &[(String, String)]) -> Vec<Pair> {
+    mapping
+        .iter()
+        .filter_map(|(k, v)| {
+            let rest = k.strip_prefix(PAIR_MARK)?;
+            let (first, last) = rest.split_once(PAIR_MARK)?;
+            Some(Pair { first: first.to_string(), last: last.to_string(), base: v.clone() })
+        })
+        .collect()
+}
+
+/// Sieht `s` aus wie ein Code (`LE-K7M`, `LE-K7M-VN2`, `KL-B3D`)?
+pub fn is_code(s: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^(?:LE|MN|KL|BG|PN)[-_][A-Z0-9]{3}(?:[-_][A-Z0-9]{1,5})?$").expect("gültig")).is_match(s)
+}
+
+/// Dasselbe Mapping mit Codes in der Form für Bezeichner (`LE_K7M_VN`):
+/// für Quellcode und Excel-Blattnamen, Tabellennamen, definierte Namen und
+/// Formeln. Ein Bindestrich wäre dort ein Minus oder ungültig (D1–D3).
+/// E-Mail-Platzhalter bleiben, wie sie sind.
+pub fn identifier_form(mapping: &[(String, String)]) -> Vec<(String, String)> {
+    mapping.iter().map(|(k, v)| (k.clone(), if is_code(v) { v.replace('-', "_") } else { v.clone() })).collect()
+}
+
 fn sort_longest_first(list: &mut [(String, String)]) {
     list.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
 }
@@ -36,6 +87,7 @@ fn sort_longest_first(list: &mut [(String, String)]) {
 /// Vorwärts-Mapping (Anonymisierung): Personen, Klassen und Begriffe → Code.
 pub fn anonymize_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
     let mut out = person_forward(vault);
+    out.extend(person_pairs(vault));
     for t in vault.placeholders.iter().filter(|p| p.active && matches!(p.kind, PlaceholderKind::Class | PlaceholderKind::Term)) {
         // Personen-Bezeichner haben Vorrang, falls ein Begriff gleich lautet
         if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.original)) {
@@ -74,7 +126,8 @@ pub fn apply_to_text(text: &str, mapping: &[(String, String)]) -> String {
 /// Hier wird auch mitten im Wort ersetzt («MüllerAnna_Pruefung»): im Dateinamen
 /// wäre ein stehen gebliebener Name schlimmer als ein verändertes Wort.
 pub fn output_stem(stem: &str, mapping: &[(String, String)]) -> String {
-    let s: String = apply(stem, mapping, false)
+    let stem = replace_name_pairs(stem, mapping);
+    let s: String = apply(&stem, mapping, false)
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
         .collect();
@@ -85,9 +138,60 @@ pub fn output_stem(stem: &str, mapping: &[(String, String)]) -> String {
     }
 }
 
-/// Personen: (Originaltext, Code).
-/// Texte, die auf mehrere Personen passen, werden übersprungen.
-/// Namensteile (`-VN1` …) kommen erst mit dem neuen Hinweg dazu.
+/// Vor- und Nachname derselben Person nebeneinander, in beliebiger
+/// Reihenfolge, getrennt durch `_`, `-`, Punkt, Leerzeichen oder nichts
+/// («Beispiel_Nina», «nina.beispiel», «NinaBeispiel»): nur der Grundcode.
+fn replace_name_pairs(stem: &str, mapping: &[(String, String)]) -> String {
+    let mut out = stem.to_string();
+    for p in pairs(mapping) {
+        // auch innerhalb mehrteiliger Namen beliebige Trenner («jan_peter_frei»)
+        let flex = |name: &str| name.split([' ', '-']).filter(|x| !x.is_empty()).map(crate::spelling::key_pattern).collect::<Vec<_>>().join(r"[_\-. ]?");
+        let (f, l) = (flex(&p.first), flex(&p.last));
+        let pattern = format!(r"(?i)(?:{f}[_\-. ]?{l}|{l}[_\-. ]?{f})");
+        let Ok(re) = regex::Regex::new(&pattern) else { continue };
+        let mut result = String::with_capacity(out.len());
+        let mut last = 0;
+        for m in re.find_iter(&out) {
+            // links und rechts kein Buchstabe (wie bei ganzen Wörtern; `_` trennt)
+            let left = out[..m.start()].chars().next_back().is_some_and(crate::spelling::is_word_char);
+            let right = out[m.end()..].chars().next().is_some_and(crate::spelling::is_word_char);
+            if left || right {
+                continue;
+            }
+            result.push_str(&out[last..m.start()]);
+            result.push_str(&p.base);
+            last = m.end();
+        }
+        result.push_str(&out[last..]);
+        out = result;
+    }
+    out
+}
+
+/// Namenspaare aller Personen als Steuereinträge (siehe `PAIR_MARK`). Paare,
+/// die auf mehrere Personen passen (gleicher voller Name), fehlen.
+fn person_pairs(vault: &ProjectVault) -> Vec<(String, String)> {
+    let mut seen: HashMap<(String, String), Option<String>> = HashMap::new();
+    for person in &vault.persons {
+        let (first, last) = (person.first_name.trim(), person.last_name.trim());
+        let Some(base) = vault.code_for(person.id) else { continue };
+        if first.is_empty() || last.is_empty() {
+            continue;
+        }
+        seen.entry((first.to_string(), last.to_string()))
+            .and_modify(|e| *e = None)
+            .or_insert_with(|| Some(base.to_string()));
+    }
+    let folded: Vec<(String, String)> = seen.keys().map(|(f, l)| (fold(f), fold(l))).collect();
+    seen.into_iter()
+        .filter(|((f, l), _)| folded.iter().filter(|(a, b)| *a == fold(f) && *b == fold(l)).count() == 1)
+        .filter_map(|((f, l), base)| Some((format!("{PAIR_MARK}{f}{PAIR_MARK}{l}"), base?)))
+        .collect()
+}
+
+/// Personen: (Originaltext, Code). Texte, die auf mehrere Personen passen
+/// (gleicher Vorname, Vorname der einen und Nachname der anderen, gleicher
+/// voller Name), bekommen ihren `MN`-Code statt eines Personen-Codes.
 fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
     use PlaceholderKind::*;
     // gefalteter Text → (Rang der Art, Original, Code, Person)
@@ -100,9 +204,11 @@ fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
             LastFirst => 1,
             Last => 2,
             First => 3,
-            Email(_) => 4,
-            EmailLocal(_) => 5,
-            Matriculation => 6,
+            LastPart(_) => 4,
+            FirstPart(_) => 5,
+            Email(_) => 6,
+            EmailLocal(_) => 7,
+            Matriculation => 8,
             _ => continue,
         };
         let key = fold(&p.original);
@@ -114,10 +220,22 @@ fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
             }
         }
     }
+    let mn: HashMap<String, &str> = vault
+        .placeholders
+        .iter()
+        .filter(|p| p.active && p.kind == Ambiguous)
+        .map(|p| (fold(&p.original), p.code.as_str()))
+        .collect();
     let mut out: Vec<(String, String)> = map
         .into_iter()
-        .filter(|(k, _)| !ambiguous.contains(k))
-        .map(|(_, (_, orig, code, _))| (orig, code))
+        .filter_map(|(k, (_, orig, code, _))| {
+            if ambiguous.contains(&k) {
+                // ohne MN-Code (Vorrat erschöpft) lieber auslassen als falsch zuordnen
+                mn.get(&k).map(|c| (orig, c.to_string()))
+            } else {
+                Some((orig, code))
+            }
+        })
         .collect();
     sort_longest_first(&mut out);
     out
@@ -217,20 +335,21 @@ mod tests {
         let v = vault_with_person();
         let fwd = anonymize_mapping(&v);
         let rev = deanonymize_mapping(&v);
-        for (real, code) in &fwd {
+        for (real, code) in fwd.iter().filter(|(k, _)| !k.starts_with(PAIR_MARK)) {
             assert!(rev.iter().any(|(c, r)| c == code && r == real), "{code}");
         }
     }
 
     #[test]
-    fn duplicate_first_name_is_ambiguous_and_skipped() {
+    fn duplicate_first_name_gets_mn_code() {
         let mut v = ProjectVault::new("Test");
         v.persons.push(Person::new("Anna", "Müller"));
         v.persons.push(Person::new("Anna", "Schulz"));
         v.sync_codes().unwrap();
         let m = anonymize_mapping(&v);
-        // "anna" allein darf nicht einer Person zugeordnet werden
-        assert!(!m.iter().any(|(k, _)| k == "Anna"));
+        // «Anna» allein gehört keiner Person: MN-Code (A1)
+        let anna = m.iter().find(|(k, _)| k == "Anna").map(|(_, c)| c.clone()).unwrap();
+        assert!(anna.starts_with("MN-"), "{anna}");
         // volle Namen schon
         assert!(m.iter().any(|(k, _)| k == "Anna Müller"));
         assert!(m.iter().any(|(k, _)| k == "Anna Schulz"));
@@ -271,10 +390,14 @@ mod tests {
     fn file_names_are_anonymised() {
         let v = vault_with_person();
         let code = v.code_for(v.persons[0].id).unwrap();
-        let stem = output_stem("Müller_Anna_Pruefung", &anonymize_mapping(&v));
-        assert_eq!(stem, format!("{code}-NN_{code}-VN_Pruefung"));
-        let back = output_stem(&stem, &deanonymize_mapping(&v));
-        assert_eq!(back, "Müller_Anna_Pruefung");
+        let m = anonymize_mapping(&v);
+        // Vor- und Nachname nebeneinander: nur der Grundcode
+        for stem in ["Müller_Anna_Pruefung", "anna.mueller_Pruefung", "AnnaMüller_Pruefung", "Anna Müller_Pruefung", "Müller-Anna_Pruefung"] {
+            assert_eq!(output_stem(stem, &m), format!("{code}_Pruefung"), "{stem}");
+        }
+        assert_eq!(output_stem("Müller_Pruefung_Anna", &m), format!("{code}-NN_Pruefung_{code}-VN"));
+        let back = output_stem(&format!("{code}_Pruefung"), &deanonymize_mapping(&v));
+        assert_eq!(back, "Anna Müller_Pruefung");
     }
 
     /// Projekte aus Version 1: die erfundenen Namen gehen weiterhin zurück.

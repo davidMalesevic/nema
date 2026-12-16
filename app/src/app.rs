@@ -139,6 +139,9 @@ pub struct App {
     export_outcome: Option<Outcome>,
     /// Mögliche Tippfehler-Varianten aus dem letzten Export
     review: Vec<ReviewItem>,
+    /// Originale des letzten Exports enthielten schon Text wie ein Code:
+    /// Export bleibt zur Prüfung markiert
+    preexisting_codes: bool,
 
     // Schritt 3: Namen zurückholen
     back_docs: Vec<DocItem>,
@@ -255,6 +258,7 @@ impl App {
             run_label: String::new(),
             export_outcome: None,
             review: Vec::new(),
+            preexisting_codes: false,
             back_docs: Vec::new(),
             return_outcome: None,
             paste_into: None,

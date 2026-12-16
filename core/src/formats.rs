@@ -55,34 +55,34 @@ const TABLE: &[(&str, Format)] = &[
     ("ini", Format::Text(TextKind::Plain)),
     ("log", Format::Text(TextKind::Plain)),
     // Quellcode: Namen stehen in Kopfkommentaren, Strings, E-Mail-Adressen
-    ("py", Format::Text(TextKind::Plain)),
-    ("java", Format::Text(TextKind::Plain)),
-    ("js", Format::Text(TextKind::Plain)),
-    ("mjs", Format::Text(TextKind::Plain)),
-    ("ts", Format::Text(TextKind::Plain)),
-    ("jsx", Format::Text(TextKind::Plain)),
-    ("tsx", Format::Text(TextKind::Plain)),
-    ("cs", Format::Text(TextKind::Plain)),
-    ("c", Format::Text(TextKind::Plain)),
-    ("h", Format::Text(TextKind::Plain)),
-    ("cpp", Format::Text(TextKind::Plain)),
-    ("hpp", Format::Text(TextKind::Plain)),
-    ("ino", Format::Text(TextKind::Plain)),
-    ("sql", Format::Text(TextKind::Plain)),
-    ("php", Format::Text(TextKind::Plain)),
-    ("css", Format::Text(TextKind::Plain)),
-    ("scss", Format::Text(TextKind::Plain)),
-    ("sh", Format::Text(TextKind::Plain)),
-    ("ps1", Format::Text(TextKind::Plain)),
-    ("bat", Format::Text(TextKind::Plain)),
-    ("rb", Format::Text(TextKind::Plain)),
-    ("go", Format::Text(TextKind::Plain)),
-    ("rs", Format::Text(TextKind::Plain)),
-    ("kt", Format::Text(TextKind::Plain)),
-    ("swift", Format::Text(TextKind::Plain)),
-    ("r", Format::Text(TextKind::Plain)),
-    ("vb", Format::Text(TextKind::Plain)),
-    ("lua", Format::Text(TextKind::Plain)),
+    ("py", Format::Text(TextKind::Code)),
+    ("java", Format::Text(TextKind::Code)),
+    ("js", Format::Text(TextKind::Code)),
+    ("mjs", Format::Text(TextKind::Code)),
+    ("ts", Format::Text(TextKind::Code)),
+    ("jsx", Format::Text(TextKind::Code)),
+    ("tsx", Format::Text(TextKind::Code)),
+    ("cs", Format::Text(TextKind::Code)),
+    ("c", Format::Text(TextKind::Code)),
+    ("h", Format::Text(TextKind::Code)),
+    ("cpp", Format::Text(TextKind::Code)),
+    ("hpp", Format::Text(TextKind::Code)),
+    ("ino", Format::Text(TextKind::Code)),
+    ("sql", Format::Text(TextKind::Code)),
+    ("php", Format::Text(TextKind::Code)),
+    ("css", Format::Text(TextKind::Code)),
+    ("scss", Format::Text(TextKind::Code)),
+    ("sh", Format::Text(TextKind::Code)),
+    ("ps1", Format::Text(TextKind::Code)),
+    ("bat", Format::Text(TextKind::Code)),
+    ("rb", Format::Text(TextKind::Code)),
+    ("go", Format::Text(TextKind::Code)),
+    ("rs", Format::Text(TextKind::Code)),
+    ("kt", Format::Text(TextKind::Code)),
+    ("swift", Format::Text(TextKind::Code)),
+    ("r", Format::Text(TextKind::Code)),
+    ("vb", Format::Text(TextKind::Code)),
+    ("lua", Format::Text(TextKind::Code)),
     ("puml", Format::Text(TextKind::Plain)),
     ("mmd", Format::Text(TextKind::Plain)),
 ];
@@ -325,6 +325,11 @@ pub fn output_paths(files: &[PathBuf], out_dir: &Path, mapping: &[(String, Strin
         c.components().any(|x| matches!(x, Component::Normal(_))) && !home.as_ref().is_some_and(|h| h.starts_with(c))
     });
     let mut used: HashSet<String> = HashSet::new();
+    // Liegt Quellcode im Lauf, bekommen auch die Ordner die Form für
+    // Bezeichner: Paketnamen in `import`-Zeilen blieben sonst gültig nur mit
+    // dem alten Namen.
+    let ident = mapping::identifier_form(mapping);
+    let dir_mapping = if files.iter().any(|f| is_code(f)) { &ident[..] } else { mapping };
     files
         .iter()
         .map(|f| {
@@ -332,7 +337,7 @@ pub fn output_paths(files: &[PathBuf], out_dir: &Path, mapping: &[(String, Strin
             if let Some(rel) = common.as_ref().and_then(|c| f.parent()?.strip_prefix(c).ok()) {
                 for c in rel.components() {
                     if let Component::Normal(s) = c {
-                        dir.push(mapping::output_stem(&s.to_string_lossy(), mapping));
+                        dir.push(mapping::output_stem(&s.to_string_lossy(), dir_mapping));
                     }
                 }
             }
@@ -341,10 +346,26 @@ pub fn output_paths(files: &[PathBuf], out_dir: &Path, mapping: &[(String, Strin
         .collect()
 }
 
+/// Quellcode-Datei (Codes mit Unterstrich, kein Suffix im Namen)?
+fn is_code(path: &Path) -> bool {
+    format_of(path) == Some(Format::Text(TextKind::Code))
+}
+
 /// Freier Ausgabepfad in `dir` für `input` (übersetzter Name + Suffix).
+/// Quellcode behält beim Anonymisieren seinen Namen ohne `_anonym` und
+/// bekommt Codes in der Form für Bezeichner, sonst brächen `import`-Zeilen.
+/// Der Export liegt ohnehin in einem eigenen Ordner.
 pub(crate) fn output_name_in(dir: &Path, input: &Path, mapping: &[(String, String)], suffix: &str, used: &mut HashSet<String>) -> PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "datei".into());
     let ext = ext_of(input);
+    let code = is_code(input);
+    let ident;
+    let (mapping, suffix) = if code {
+        ident = mapping::identifier_form(mapping);
+        (&ident[..], if suffix == "_anonym" { "" } else { suffix })
+    } else {
+        (mapping, suffix)
+    };
     let base = mapping::output_stem(&stem, mapping);
     let dot_ext = if ext.is_empty() { String::new() } else { format!(".{ext}") };
     let mut n = 1;

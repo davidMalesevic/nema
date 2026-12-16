@@ -38,6 +38,9 @@ pub struct Matcher {
     /// Länge des längsten Suchtexts (Bytes)
     longest: usize,
     whole_words: bool,
+    /// Suchtexte (klein), die zugleich häufige Wörter sind: im Dokumenttext
+    /// nur gross geschrieben ersetzen (siehe `words`)
+    cautious: std::collections::HashSet<String>,
 }
 
 /// Erst bei Bedarf kompiliert: die Akzent-Klassen machen das Kompilieren teuer,
@@ -71,7 +74,8 @@ impl Matcher {
     /// `whole_words = false` ersetzt auch mitten im Wort (für Dateinamen wie
     /// «MüllerAnna.docx»: dort ist ein stehen gebliebener Name schlimmer).
     pub fn new(mapping: &[(String, String)], whole_words: bool) -> Result<Self, regex::Error> {
-        let mut sorted: Vec<&(String, String)> = mapping.iter().filter(|(k, _)| !k.is_empty()).collect();
+        // Steuereinträge (Namenspaare, siehe `mapping::pairs`) sind keine Suchtexte
+        let mut sorted: Vec<&(String, String)> = mapping.iter().filter(|(k, _)| !k.is_empty() && !k.starts_with(crate::mapping::PAIR_MARK)).collect();
         sorted.sort_by_key(|(k, _)| Reverse(k.len()));
         let patterns: Vec<String> = sorted.iter().map(|(k, _)| key_pattern(k)).collect();
         // Jeder Buchstabe ist eine Zeichenklasse mit allen Akzentformen: bei
@@ -93,7 +97,8 @@ impl Matcher {
             .collect();
         let lookup = sorted.iter().map(|(k, v)| (k.to_lowercase(), (k.clone(), v.clone()))).collect();
         let longest = sorted.first().map_or(0, |(k, _)| k.len());
-        Ok(Self { re, lookup, anchored, longest, whole_words })
+        let cautious = sorted.iter().filter(|(k, _)| crate::words::is_common_word(k)).map(|(k, _)| k.to_lowercase()).collect();
+        Ok(Self { re, lookup, anchored, longest, whole_words, cautious })
     }
 
     /// Wie `new`, aber pro Mapping nur einmal gebaut: ein Lauf verarbeitet
@@ -196,7 +201,13 @@ impl Matcher {
                 }
             }
             if accept {
-                out.push(self.found(text, start, end));
+                let found = self.found(text, start, end);
+                // «max. 2 Punkte», «zu lang»: klein geschriebene häufige Wörter
+                // bleiben stehen und kommen ins Review
+                let word = self.whole_words && self.cautious.contains(&found.key.to_lowercase()) && crate::words::starts_lowercase(&text[start..end]);
+                if !word {
+                    out.push(found);
+                }
                 pos = end;
             } else {
                 // ein Zeichen weiter

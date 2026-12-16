@@ -650,8 +650,43 @@ fn convert_odf_numeric_ids(xml: &str, matcher: &Matcher) -> String {
     .into_owned()
 }
 
+/// Was ein Teil ausser dem Matcher braucht.
+struct PartCtx<'a> {
+    /// Matcher mit Codes in der Form für Bezeichner (`LE_K7M_VN`)
+    ident: &'a Matcher,
+    /// Namenspaare für Tabellenzeilen
+    pairs: &'a [crate::mapping::Pair],
+    /// Excel: Texte aus `sharedStrings.xml`
+    shared: &'a [String],
+}
+
+/// Ersetzt mit der Form für Bezeichner, wo ein Bindestrich ungültig wäre (D2,
+/// D3): Formeln (`<f>`, `<c:f>`), Tabellennamen, Pivot-Quellen. Blattnamen
+/// und definierte Namen stehen in `xl/workbook.xml`, das ganz so übersetzt wird.
+fn replace_identifiers(xml: &str, ident: &Matcher, hits: &mut Hits) -> String {
+    static F: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let f = re(&F, r"<((?:[A-Za-z_][\w.-]*:)?)f\b[^>/]*>([^<]+)</(?:[A-Za-z_][\w.-]*:)?f>");
+    let tag = re(&TAG, r"<(?:[A-Za-z_][\w.-]*:)?(?:table|worksheetSource)\b[^>]*>");
+    let attr = re(&ATTR, r#"\s(?:name|displayName|sheet)="([^"]*)""#);
+    let mut groups: Vec<Vec<Seg>> = Vec::new();
+    for c in f.captures_iter(xml) {
+        let m = c.get(2).expect("Gruppe 2");
+        groups.push(vec![Seg::new(m.start(), m.end(), Decode::Xml)]);
+    }
+    for t in tag.find_iter(xml) {
+        for a in attr.captures_iter(t.as_str()) {
+            let m = a.get(1).expect("Gruppe 1");
+            groups.push(vec![Seg::new(t.start() + m.start(), t.start() + m.end(), Decode::Xml)]);
+        }
+    }
+    groups.sort_by_key(|g| g[0].start);
+    textview::replace_groups(xml, &groups, ident, &textview::escape_xml_attr, hits).unwrap_or_else(|| xml.to_string())
+}
+
 /// Ersetzt in einem XML-Teil. None, wenn sich nichts geändert hat.
-fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, hits: &mut Hits, authors: &mut Authors) -> Option<String> {
+fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, ctx: &PartCtx, hits: &mut Hits, authors: &mut Authors) -> Option<String> {
     let mut cur = sanitize_part(name, xml, kind, authors);
     if name.to_ascii_lowercase().ends_with(".rels") {
         cur = replace_external_targets(&cur, matcher, hits);
@@ -663,11 +698,18 @@ fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, hi
     }
     let sheet = kind == OfficeKind::Xlsx && name.starts_with("xl/worksheets/");
     if sheet {
+        cur = crate::tables::xlsx_rows(&cur, ctx.shared, ctx.pairs, hits);
         cur = convert_numeric_ids(&cur, matcher, hits);
     }
     if kind == OfficeKind::Odf && name.ends_with("content.xml") {
+        cur = crate::tables::ods_rows(&cur, ctx.pairs, hits);
         cur = convert_odf_numeric_ids(&cur, matcher);
     }
+    if kind == OfficeKind::Xlsx || name.contains("/charts/") {
+        cur = replace_identifiers(&cur, ctx.ident, hits);
+    }
+    // Blattnamen und definierte Namen: ganzer Teil in der Form für Bezeichner
+    let matcher = if kind == OfficeKind::Xlsx && name == "xl/workbook.xml" { ctx.ident } else { matcher };
     let base = cfg_for(kind);
     let cfg = XmlCfg { xlsx_cells: sheet, ..*base };
     if let Some(new) = textview::replace_groups(&cur, &xml_groups(&cur, &cfg), matcher, &textview::escape_xml_attr, hits) {
@@ -776,6 +818,10 @@ pub(crate) fn read_limited(entry: impl Read, total: &mut u64) -> Result<Vec<u8>,
 
 pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapping: &[(String, String)], opts: Options) -> Result<FileStats, crate::formats::FormatError> {
     let matcher = build_matcher(mapping)?;
+    let ident = build_matcher(&crate::mapping::identifier_form(mapping))?;
+    let pairs = crate::mapping::pairs(mapping);
+    let shared = if kind == OfficeKind::Xlsx { read_shared_strings(input) } else { Vec::new() };
+    let ctx = PartCtx { ident: &ident, pairs: &pairs, shared: &shared };
     let mut hits = Hits::default();
     let mut stats = FileStats::default();
     let mut authors = Authors::default();
@@ -790,13 +836,25 @@ pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapp
             return Ok(Some(buf));
         }
         let Ok(xml) = String::from_utf8(buf.clone()) else { return Ok(Some(buf)) };
-        Ok(Some(match transform_part(name, &xml, kind, &matcher, &mut hits, &mut authors) {
+        Ok(Some(match transform_part(name, &xml, kind, &matcher, &ctx, &mut hits, &mut authors) {
             Some(new) => new.into_bytes(),
             None => buf,
         }))
     })?;
     stats.merge(FileStats::from_hits(hits));
     Ok(stats)
+}
+
+/// Texte aus `xl/sharedStrings.xml` der Eingabe (für Tabellenzeilen).
+fn read_shared_strings(input: &Path) -> Vec<String> {
+    let read = || -> Option<String> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(input).ok()?).ok()?;
+        let entry = zip.by_name("xl/sharedStrings.xml").ok()?;
+        let mut s = String::new();
+        entry.take(MAX_ENTRY_BYTES).read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    read().map(|xml| crate::tables::shared_strings(&xml)).unwrap_or_default()
 }
 
 /// Teile mit sichtbarem Inhalt (für die Tippfehler-Suche; Designs, Schriften

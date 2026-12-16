@@ -15,8 +15,11 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKind {
-    /// Text, Quellcode: unverändert durchsuchen
+    /// Text: unverändert durchsuchen
     Plain,
+    /// Quellcode: wie Plain, Codes aber mit Unterstrichen (`LE_K7M_VN`),
+    /// damit Bezeichner gültig bleiben
+    Code,
     /// CSV/TSV: wie Plain; neue Umlaute in einer reinen ASCII-Datei → UTF-8 mit BOM,
     /// damit Excel sie richtig anzeigt
     Csv,
@@ -108,7 +111,7 @@ pub(crate) fn encode(s: &str, enc: Encoding) -> Vec<u8> {
 fn groups(text: &str, kind: TextKind) -> Vec<Vec<Seg>> {
     let whole = |d| vec![vec![Seg::new(0, text.len(), d)]];
     match kind {
-        TextKind::Plain | TextKind::Csv => whole(Decode::Raw),
+        TextKind::Plain | TextKind::Code | TextKind::Csv => whole(Decode::Raw),
         TextKind::Markdown | TextKind::Html => whole(Decode::Html),
         TextKind::Xml => whole(Decode::Xml),
         TextKind::Tex => whole(Decode::Tex),
@@ -149,7 +152,7 @@ fn escape_for(kind: TextKind) -> fn(&str) -> String {
     match kind {
         TextKind::Html | TextKind::Xml => textview::escape_xml_attr,
         TextKind::Json => textview::escape_json,
-        TextKind::Plain | TextKind::Csv | TextKind::Markdown | TextKind::Tex => textview::no_escape,
+        TextKind::Plain | TextKind::Code | TextKind::Csv | TextKind::Markdown | TextKind::Tex => textview::no_escape,
     }
 }
 
@@ -158,8 +161,23 @@ pub(crate) fn replace_text(text: &str, kind: TextKind, mapping: &[(String, Strin
     if mapping.is_empty() {
         return Ok(None);
     }
+    // Quellcode: Codes in der Form für Bezeichner (`LE_K7M_VN`), sonst
+    // würde aus `nina_punkte` ein Minus-Ausdruck (D1)
+    let ident;
+    let mapping = if kind == TextKind::Code {
+        ident = crate::mapping::identifier_form(mapping);
+        &ident[..]
+    } else {
+        mapping
+    };
     let matcher = build_matcher(mapping)?;
-    Ok(textview::replace_groups(text, &groups(text, kind), &matcher, &escape_for(kind), hits))
+    // Tabellenzeilen mit Vor- und Nachname in getrennten Spalten
+    let rows = if kind == TextKind::Csv { crate::tables::csv_rows(text, &crate::mapping::pairs(mapping), hits) } else { None };
+    let text_now = rows.as_deref().unwrap_or(text);
+    match textview::replace_groups(text_now, &groups(text_now, kind), &matcher, &escape_for(kind), hits) {
+        Some(new) => Ok(Some(new)),
+        None => Ok(rows),
+    }
 }
 
 pub(crate) fn process_bytes(bytes: &[u8], kind: TextKind, mapping: &[(String, String)], hits: &mut Hits) -> Result<Vec<u8>, regex::Error> {

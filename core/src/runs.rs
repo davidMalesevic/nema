@@ -108,6 +108,27 @@ pub struct Export {
     pub outputs: Vec<Option<PathBuf>>,
     /// Ergebnis der Schlusskontrolle (Klartext nur im Arbeitsspeicher)
     pub findings: Vec<crate::audit::Finding>,
+    /// Originale, in denen schon vor dem Export Text wie ein Code dieses
+    /// Projekts steht (Datei, Anzahl)
+    pub preexisting: Vec<(PathBuf, usize)>,
+}
+
+/// Stellen in den Originalen, die schon wie ein Code dieses Projekts aussehen
+/// (Datei → Anzahl). Beim Zurückholen würden sie ersetzt; darum vor dem
+/// Export melden.
+pub fn existing_codes(vault: &crate::project::ProjectVault, files: &[PathBuf]) -> Vec<(PathBuf, usize)> {
+    let codes: Vec<String> = vault.placeholders.iter().flat_map(|p| [p.code.clone(), p.code.replace('-', "_")]).collect();
+    if codes.is_empty() {
+        return Vec::new();
+    }
+    let needles = crate::audit::Needles::new(codes);
+    files
+        .iter()
+        .filter_map(|f| {
+            let n = crate::audit::check_file(f, &needles).ok()?.into_iter().filter(|x| x.level == crate::audit::Level::Fund).count();
+            (n > 0).then(|| (f.clone(), n))
+        })
+        .collect()
 }
 
 /// Schlusskontrolle eines Export-Ordners.
@@ -201,6 +222,7 @@ pub fn export_anonymized(
     if vault.sync_codes()? {
         store.save_project(&vault)?;
     }
+    let preexisting = existing_codes(&vault, files);
     let mapping = mapping::anonymize_mapping(&vault);
     debug_assert!(mapping.iter().all(|(_, code)| vault.placeholders.iter().any(|p| &p.code == code)));
     let (mut record, folder, outputs) = run_files(&RunParams {
@@ -214,13 +236,20 @@ pub fn export_anonymized(
         suffix: "_anonym",
     })?;
     let findings = check_export(&vault, &folder)?;
+    for (entry, f) in record.entries.iter_mut().zip(files) {
+        if let Some((_, n)) = preexisting.iter().find(|(p, _)| p == f) {
+            entry.warnings.push(format!(
+                "Enthält schon vor dem Export {n} Stelle(n), die wie ein Code dieses Projekts aussehen. Beim Zurückholen würden sie durch Namen ersetzt."
+            ));
+        }
+    }
     for (entry, out) in record.entries.iter_mut().zip(&outputs) {
         if let Some(rel) = out.as_ref().and_then(|o| o.strip_prefix(&folder).ok()) {
             entry.audit_findings = findings.iter().filter(|f| f.file.starts_with(rel) || rel.starts_with(&f.file)).count();
         }
     }
     store.log_run(&record)?;
-    Ok(Export { record, folder, outputs, findings })
+    Ok(Export { record, folder, outputs, findings, preexisting })
 }
 
 fn log_and_return(store: &VaultStore, (record, folder, _): (RunRecord, PathBuf, Vec<Option<PathBuf>>)) -> Result<(RunRecord, PathBuf), RunError> {
@@ -545,14 +574,16 @@ mod tests {
         assert!(!record.label.contains("Müller"), "{}", record.label);
         assert!(!folder_name.contains("INF") && !folder_name.contains("Müller"), "{folder_name}");
         let names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(names, vec![format!("{a}-NN_{a}-VN_anonym.docx")]);
+        // Vor- und Nachname im Dateinamen: nur der Grundcode
+        assert_eq!(names, vec![format!("{a}_anonym.docx")]);
         assert!(!record.entries[0].source.contains("Müller") && !record.entries[0].output.contains("Müller"));
 
         // zurück: Dateiname und Inhalt tragen wieder den echten Namen, das Protokoll nicht
         let back_dir = tmp("back");
         std::fs::create_dir_all(&back_dir).unwrap();
         let (rec2, back_folder) = deanonymize_folder(&store, pid, "zurück", &folder, &back_dir).unwrap();
-        let back_file = back_folder.join("Müller_Anna_anonym_deanonym.docx");
+        // der Grundcode steht für «Vorname Nachname»
+        let back_file = back_folder.join("Anna Müller_anonym_deanonym.docx");
         assert!(back_file.exists(), "{:?}", std::fs::read_dir(&back_folder).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
         assert!(read_docx_text(&back_file).contains("Anna Müller"));
         assert!(!rec2.entries[0].source.contains("Müller") && !rec2.entries[0].output.contains("Müller"));

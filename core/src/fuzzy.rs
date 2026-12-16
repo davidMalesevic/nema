@@ -117,7 +117,7 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
     // trifft das exakte Matching die Stelle schon? (gecacht über alle Aufrufe)
     let exact = Matcher::cached(mapping, true).ok();
 
-    for (ident, repl) in mapping {
+    for (ident, repl) in mapping.iter().filter(|(k, _)| !k.starts_with(crate::mapping::PAIR_MARK)) {
         let n = ident.split_whitespace().count();
         if n == 0 || words.len() < n {
             continue;
@@ -138,7 +138,10 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
                 continue;
             }
             // Schreibvarianten («Mueller», «Jose») ersetzt schon das exakte Matching
-            if exact.as_ref().is_some_and(|m| m.is_variant(ident, &cand)) {
+            // – ausser klein geschriebene häufige Wörter («max.», «zu lang»): die
+            // ersetzt das exakte Matching bewusst nicht, sie gehören ins Review
+            let word = crate::words::is_common_word(ident) && crate::words::starts_lowercase(&cand);
+            if !word && exact.as_ref().is_some_and(|m| m.is_variant(ident, &cand)) {
                 continue;
             }
             if !seen.insert((w, id_lower.clone())) {

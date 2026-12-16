@@ -242,6 +242,19 @@ impl App {
                 self.set_status(Status::Neutral, "Person entfernt.");
             }
             ui.add_space(8.0);
+            let dups = vault.duplicate_full_names();
+            if !dups.is_empty() {
+                widgets::message(
+                    ui,
+                    p,
+                    Msg::Warning,
+                    &format!(
+                        "Gleicher Name bei mehreren Personen: {}. Im Export steht dafür ein gemeinsamer Code (MN-…); der Name allein genügt nicht zur Zuordnung. Ergänze z.B. eine E-Mail-Adresse oder prüfe die Zuordnung selbst.",
+                        dups.join(", ")
+                    ),
+                );
+                ui.add_space(8.0);
+            }
         }
 
         ui.label(RichText::new("Einzelne Person nur für dieses Projekt").font(widgets::medium(13.0)).color(p.muted));
@@ -390,7 +403,7 @@ impl App {
         let label = if self.run_label.trim().is_empty() { vault.name.clone() } else { self.run_label.trim().to_string() };
         self.review.clear();
         match runs::export_anonymized(&store, vault.id, &label, &files, &dirs.for_ai) {
-            Ok(runs::Export { record: rec, folder, outputs, findings }) => {
+            Ok(runs::Export { record: rec, folder, outputs, findings, preexisting }) => {
                 let mut items = Vec::new();
                 let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
                 let residuals = rec.entries.iter().any(|e| !e.residuals.is_empty());
@@ -440,7 +453,8 @@ impl App {
                 if !self.review.is_empty() {
                     status.push_str(&format!(", {} mögliche Tippfehler zu prüfen", self.review.len()));
                 }
-                let warn = no_person > 0 || residuals || failed > 0 || !findings.is_empty() || !self.review.is_empty();
+                self.preexisting_codes = !preexisting.is_empty();
+                let warn = no_person > 0 || residuals || failed > 0 || !findings.is_empty() || !self.review.is_empty() || self.preexisting_codes;
                 self.set_status(if warn { Status::Warning } else { Status::Success }, status);
                 self.export_outcome = Some(Outcome { folder, items });
                 self.finish_export(findings);
@@ -516,7 +530,8 @@ impl App {
                 });
             }
         }
-        if !findings.is_empty() || review_open {
+        // Originale mit Text, der wie ein Code aussieht: selbst prüfen
+        if !findings.is_empty() || review_open || self.preexisting_codes {
             return;
         }
         match runs::release_export(&outcome.folder) {

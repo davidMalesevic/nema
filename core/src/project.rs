@@ -450,6 +450,19 @@ impl ProjectVault {
         true
     }
 
+    /// Volle Namen, die mehrere Personen tragen. Der Name allein genügt dann
+    /// nicht zur Zuordnung: Im Export steht für ihn ein `MN`-Code.
+    pub fn duplicate_full_names(&self) -> Vec<String> {
+        let mut seen: HashMap<String, (String, usize)> = HashMap::new();
+        for p in &self.persons {
+            let e = seen.entry(fold(&p.full_name())).or_insert_with(|| (p.full_name(), 0));
+            e.1 += 1;
+        }
+        let mut out: Vec<String> = seen.into_values().filter(|(_, n)| *n > 1).map(|(name, _)| name).collect();
+        out.sort();
+        out
+    }
+
     /// Erfundener Name aus Version 1 (nur noch für den Rückweg).
     pub fn assignment_for(&self, person_id: Uuid) -> Option<&PseudonymAssignment> {
         self.pseudonyms.iter().find(|p| p.person_id == person_id)
