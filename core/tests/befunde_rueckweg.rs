@@ -182,11 +182,20 @@ fn d4_d5_d6_code_forms() {
     let (store, v) = code_store(&d, &[("Nina", "Muster")]);
     let c = code(&v, "Muster");
     // D5: Zeichendreher ergibt nie einen gültigen Code
-    let swapped = format!("LE-{}{}{}", &c[4..5], &c[3..4], &c[5..6]);
-    assert!(!nema_core::pseudonym::is_valid_core(&swapped[3..]) || swapped == c);
+    // zwei verschiedene Zeichen vertauschen (bei gleichen Zeichen wäre es derselbe Code)
+    let core: Vec<char> = c[3..].chars().collect();
+    let (i, j) = [(0, 1), (1, 2), (0, 2)].into_iter().find(|&(i, j)| core[i] != core[j]).unwrap();
+    let mut t = core.clone();
+    t.swap(i, j);
+    let swapped = format!("LE-{}", t.iter().collect::<String>());
+    assert!(!nema_core::pseudonym::is_valid_core(&swapped[3..]));
+    // ein Zeichen geändert: nie gültig, nie der Code der Person
+    let other = nema_core::pseudonym::ALPHABET.chars().find(|x| *x != core[2]).unwrap();
+    let typo = format!("LE-{}{}{other}", core[0], core[1]);
+    assert!(!nema_core::pseudonym::is_valid_core(&typo[3..]));
     let lower = c.to_lowercase();
     let text = format!(
-        "{c}-VN schreibt. {lower}-vn auch. {nb}\u{2011}VN, {en}\u{2013}NN. {c}-VNs Lösung. Zum Schluss {c}.\n{c}-Note {swapped} LE-K7N {c}-VN3",
+        "{c}-VN schreibt. {lower}-vn auch. {nb}\u{2011}VN, {en}\u{2013}NN. {c}-VNs Lösung. Zum Schluss {c}.\n{c}-Note {swapped} {typo} {c}-VN3",
         nb = c.replace('-', "\u{2011}"),
         en = c.replace('-', "\u{2013}"),
     );
@@ -207,11 +216,11 @@ fn d4_d5_d6_code_forms() {
     let out = std::fs::read_to_string(&txt_out).unwrap();
     assert_eq!(
         out,
-        format!("Nina schreibt. Nina auch. Nina, Muster. Ninas Lösung. Zum Schluss Nina Muster.\nNina Muster-Note {swapped} LE-K7N {c}-VN3")
+        format!("Nina schreibt. Nina auch. Nina, Muster. Ninas Lösung. Zum Schluss Nina Muster.\nNina Muster-Note {swapped} {typo} {c}-VN3")
     );
     let w = &rec.entries.iter().find(|e| e.output.ends_with(".txt")).unwrap().warnings;
     let note = w.iter().find(|w| w.contains("wie ein Code")).expect("unbekannte Codes gemeldet");
-    for s in [swapped.as_str(), "LE-K7N", &format!("{c}-VN3")] {
+    for s in [swapped.as_str(), typo.as_str(), &format!("{c}-VN3")] {
         assert!(note.contains(s), "{s} fehlt in: {note}");
     }
     let doc = read_part_str(&folder.join("brief_deanonym.docx"), "word/document.xml").unwrap();

@@ -8,7 +8,6 @@ use egui::{pos2, vec2, Align, CornerRadius, Layout, Margin, Rect, RichText, Sens
 use nema_core::crypto;
 use nema_core::csv_import;
 use nema_core::formats;
-use nema_core::fuzzy::FuzzyHit;
 use nema_core::mapping;
 use nema_core::person::Person;
 use nema_core::project::{OutputDirs, ProjectMeta, ProjectVault};
@@ -16,7 +15,6 @@ use nema_core::roster::{self, Roster};
 use nema_core::runs;
 use nema_core::store::{KeyMode, StoreError, VaultStore};
 use nema_core::uuid::Uuid;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(PartialEq, Clone, Copy)]
@@ -42,14 +40,6 @@ enum View {
     Log,
 }
 
-struct ReviewItem {
-    input: PathBuf,
-    /// Ausgabedatei des Laufs, die beim Übernehmen neu geschrieben wird
-    output: PathBuf,
-    anonymize: bool,
-    hit: FuzzyHit,
-    selected: bool,
-}
 
 /// Offene Rückfrage (Bestätigungs-Dialog).
 #[derive(PartialEq, Clone, Copy)]
@@ -137,11 +127,8 @@ pub struct App {
     docs: Vec<DocItem>,
     run_label: String,
     export_outcome: Option<Outcome>,
-    /// Mögliche Tippfehler-Varianten aus dem letzten Export
-    review: Vec<ReviewItem>,
-    /// Originale des letzten Exports enthielten schon Text wie ein Code:
-    /// Export bleibt zur Prüfung markiert
-    preexisting_codes: bool,
+    /// Review des letzten Exports (Vorschläge, Funde der Schlusskontrolle)
+    review: Option<nema_core::review::Review>,
 
     // Schritt 3: Namen zurückholen
     back_docs: Vec<DocItem>,
@@ -257,8 +244,7 @@ impl App {
             docs: Vec::new(),
             run_label: String::new(),
             export_outcome: None,
-            review: Vec::new(),
-            preexisting_codes: false,
+            review: None,
             back_docs: Vec::new(),
             return_outcome: None,
             paste_into: None,
@@ -288,7 +274,7 @@ impl App {
             self.back_docs.clear();
             self.export_outcome = None;
             self.return_outcome = None;
-            self.review.clear();
+            self.review = None;
             self.run_label.clear();
         }
         self.selected = Some(id);

@@ -76,21 +76,19 @@ fn demo_store(dir: &std::path::Path) -> VaultStore {
     store
 }
 
-fn hit(location: &str, context: &str, matched: &str, replacement: &str, similarity: f32) -> ReviewItem {
-    ReviewItem {
-        input: PathBuf::from("/tmp/arbeit.docx"),
+fn hit(location: &str, context: &str, matched: &str, replacement: &str, similarity: f32) -> nema_core::review::Item {
+    nema_core::review::Item {
+        source: nema_core::fuzzy::Source::Tippfehler,
+        input: Some(PathBuf::from("/tmp/arbeit.docx")),
         output: PathBuf::from("/tmp/Nema/arbeit_anonym.docx"),
-        anonymize: true,
+        location: location.into(),
+        matched: matched.into(),
+        identifier: replacement.into(),
+        replacement: Some(replacement.into()),
+        context: context.into(),
+        similarity: Some(similarity),
+        decision: nema_core::review::Decision::Open,
         selected: true,
-        hit: FuzzyHit {
-            source: Default::default(),
-            matched: matched.into(),
-            identifier: replacement.into(),
-            replacement: replacement.into(),
-            similarity,
-            context: context.into(),
-            location: location.into(),
-        },
     }
 }
 
@@ -109,12 +107,13 @@ fn with_export(app: &mut App, home: &std::path::Path) {
     app.docs = (1..=5)
         .map(|i| DocItem { path: root.join(format!("Abgaben/Arbeit_{i}_Gruppe_A.docx")), selected: i != 3 })
         .collect();
-    app.review = vec![
-        hit("word/document.xml, Absatz 3", "…Müler unterschrieb…", "Müler", "Roth", 0.91),
-        hit("Seite 2", "…Frau Kelller notierte…", "Kelller", "Linde", 0.88),
-        hit("word/document.xml, Absatz 7", "…Anna Mühler hat…", "Mühler", "Roth", 0.84),
+    let mut items = vec![
+        hit("Absatz 3", "…Müler unterschrieb…", "Müler", "LE-K7M-NN", 0.91),
+        hit("Seite 2", "…Frau Kelller notierte…", "Kelller", "LE-3BD-NN", 0.88),
+        hit("Absatz 7", "…Anna Mühler hat…", "Mühler", "LE-K7M-NN", 0.84),
     ];
-    app.review[1].selected = false;
+    items[1].selected = false;
+    app.review = Some(nema_core::review::Review::from_items(root.join("Nema/Für die KI/PRUEFEN_Nema-Export_20261215-101500"), items));
     app.export_outcome = Some(Outcome {
         folder: root.join("Nema/Für die KI/Nema-Export_20261215-101500"),
         items: vec![
@@ -258,7 +257,7 @@ fn ablauf_mit_projektordner() {
     assert!(export.starts_with(docs.join("Nema/Für die KI")), "{}", export.display());
     // Review offen (mögliche Tippfehler): Ordner bleibt zur Prüfung markiert
     let export_name = export.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(!harness.state().review.is_empty());
+    assert!(harness.state().review.as_ref().is_some_and(|r| !r.is_done()));
     assert!(export_name.starts_with(nema_core::runs::REVIEW_PREFIX), "{export_name}");
     let vault = harness.state().vault.clone().unwrap();
     let anna = vault.code_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().to_string();

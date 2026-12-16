@@ -186,6 +186,11 @@ impl Review {
         r
     }
 
+    /// Review aus fertigen Einträgen (für Vorschaubilder und Tests der Oberfläche).
+    pub fn from_items(folder: PathBuf, items: Vec<Item>) -> Self {
+        Review { folder, files: Vec::new(), outputs: Vec::new(), items, confirmed: HashMap::new(), confirmed_names: Vec::new() }
+    }
+
     /// Noch nicht entschiedene Einträge.
     pub fn open(&self) -> usize {
         self.items.iter().filter(|i| i.decision == Decision::Open).count()

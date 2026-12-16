@@ -323,7 +323,7 @@ impl App {
         let mut rescan = false;
         let mut export = false;
         let mut open = None;
-        let mut apply = false;
+        let mut action = ReviewAction::None;
         widgets::step_card(ui, p, mode, 2, done, "Für die KI anonymisieren", &sub, |ui| {
             if self.docs.is_empty() {
                 widgets::muted(ui, p, "Im Projektordner liegen keine Prüfungen (Word, PDF, Excel, PowerPoint, Text, ZIP …). Lege sie dort ab und klicke «Neu einlesen», oder ziehe sie hierher.");
@@ -366,9 +366,9 @@ impl App {
             if let Some(outcome) = &self.export_outcome {
                 ui.add_space(8.0);
                 open = outcome_view(ui, p, outcome, "Export-Ordner öffnen");
-                if !self.review.is_empty() {
+                if let Some(review) = self.review.as_mut().filter(|r| !r.items.is_empty()) {
                     ui.add_space(8.0);
-                    apply = review_view(ui, p, &mut self.review);
+                    action = review_view(ui, p, review);
                 }
             }
         });
@@ -388,8 +388,10 @@ impl App {
         if let Some(dir) = open {
             self.open_folder(&dir);
         }
-        if apply {
-            self.apply_review();
+        match action {
+            ReviewAction::Replace => self.apply_review(),
+            ReviewAction::Harmless => self.mark_harmless(),
+            ReviewAction::None => {}
         }
     }
 
@@ -401,9 +403,13 @@ impl App {
             return;
         }
         let label = if self.run_label.trim().is_empty() { vault.name.clone() } else { self.run_label.trim().to_string() };
-        self.review.clear();
+        self.review = None;
         match runs::export_anonymized(&store, vault.id, &label, &files, &dirs.for_ai) {
-            Ok(runs::Export { record: rec, folder, outputs, findings, preexisting }) => {
+            Ok(export) => {
+                // Review aus core: Vorschläge, Funde der Schlusskontrolle, Codes im Original
+                let fresh = store.load_project(vault.id).unwrap_or_else(|_| vault.clone());
+                let review = nema_core::review::Review::new(&fresh, &files, &export);
+                let runs::Export { record: rec, folder, outputs, .. } = export;
                 let mut items = Vec::new();
                 let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
                 let residuals = rec.entries.iter().any(|e| !e.residuals.is_empty());
@@ -412,7 +418,7 @@ impl App {
                 let no_person = rec.entries.iter().filter(|e| !e.replaced_tokens.iter().any(|t| person_tokens.contains(t))).count();
                 let summary = format!("{} Dateien, {} Ersetzungen  →  {}", rec.entries.len(), total, widgets::display_path(&folder));
                 let failed = rec.entries.iter().filter(|e| e.error.is_some()).count();
-                let ok = !residuals && no_person == 0 && findings.is_empty() && failed == 0;
+                let ok = !residuals && no_person == 0 && review.is_done() && failed == 0;
                 items.push(ResultItem {
                     kind: if ok { Msg::Success } else { Msg::Warning },
                     head: if ok { "Fertig.".into() } else { "Fertig, aber bitte prüfen, bevor du den Ordner weitergibst.".into() },
@@ -440,103 +446,88 @@ impl App {
                 if no_person > 0 {
                     status.push_str(&format!(", {no_person} ohne erkannte Person — bitte prüfen"));
                 }
-                // Tippfehler-Varianten zum Prüfen (nur Personen, nicht Klassen und Begriffe)
-                let mapping = mapping::person_mapping(vault, true);
-                for (f, out) in files.iter().zip(&outputs) {
-                    let Some(out) = out else { continue };
-                    if let Ok(hits) = formats::scan_fuzzy(f, &mapping) {
-                        for hit in hits {
-                            self.review.push(ReviewItem { input: f.clone(), output: out.clone(), anonymize: true, hit, selected: true });
-                        }
-                    }
+                if !review.is_done() {
+                    status.push_str(&format!(", {} Punkte zu prüfen", review.open()));
                 }
-                if !self.review.is_empty() {
-                    status.push_str(&format!(", {} mögliche Tippfehler zu prüfen", self.review.len()));
-                }
-                self.preexisting_codes = !preexisting.is_empty();
-                let warn = no_person > 0 || residuals || failed > 0 || !findings.is_empty() || !self.review.is_empty() || self.preexisting_codes;
+                let warn = no_person > 0 || residuals || failed > 0 || !review.is_done();
                 self.set_status(if warn { Status::Warning } else { Status::Success }, status);
                 self.export_outcome = Some(Outcome { folder, items });
-                self.finish_export(findings);
+                self.review = Some(review);
+                self.finish_export();
             }
             Err(e) => self.set_status(Status::Error, format!("Anonymisieren fehlgeschlagen: {e}")),
         }
     }
 
+    /// Ausgewählte Vorschläge übernehmen: Ausgaben aus dem Original neu
+    /// schreiben (mit allen bisher bestätigten Treffern), dann erneut kontrollieren.
     fn apply_review(&mut self) {
-        let Some(vault) = self.vault.clone() else { return };
-        // bestätigte Treffer pro Datei gruppieren
-        let mut groups: HashMap<(PathBuf, PathBuf, bool), Vec<(String, String)>> = Default::default();
-        for item in self.review.iter().filter(|r| r.selected) {
-            groups
-                .entry((item.input.clone(), item.output.clone(), item.anonymize))
-                .or_default()
-                .push((item.hit.matched.clone(), item.hit.replacement.clone()));
-        }
-        if groups.is_empty() {
-            self.set_status(Status::Neutral, "Nichts ausgewählt.");
-            return;
-        }
-        let mut applied = 0usize;
-        let mut items = Vec::new();
-        for ((input, out, anonymize), extra) in groups {
-            let mut mapping = if anonymize { mapping::anonymize_mapping(&vault) } else { mapping::deanonymize_mapping(&vault) };
-            mapping.extend(extra);
-            match formats::process_file(&input, &out, &mapping) {
-                Ok(s) => {
-                    applied += 1;
-                    items.push(ResultItem {
-                        kind: Msg::Success,
-                        head: file_name(&out),
-                        detail: format!("Tippfehler ersetzt — {} Ersetzungen gesamt", s.replacements),
-                    });
-                }
-                Err(e) => items.push(ResultItem { kind: Msg::Error, head: file_name(&input), detail: format!("FEHLER: {e}") }),
-            }
-        }
+        let Some(vault) = self.fresh_vault() else { return };
+        let Some(review) = self.review.as_mut() else { return };
+        let result = review.apply_selected(&vault);
         if let Some(outcome) = self.export_outcome.as_mut() {
-            outcome.items.extend(items);
-        }
-        // übernommene Treffer aus der Liste entfernen
-        self.review.retain(|r| !r.selected);
-        self.set_status(Status::Success, format!("Tippfehler übernommen: {applied} Dateien neu geschrieben."));
-        // erneut kontrollieren, danach evtl. freigeben
-        if let Some(folder) = self.export_outcome.as_ref().map(|o| o.folder.clone()) {
-            match runs::check_export(&vault, &folder) {
-                Ok(findings) => self.finish_export(findings),
-                Err(e) => self.set_status(Status::Error, format!("Schlusskontrolle fehlgeschlagen: {e}")),
+            for (f, err) in &result.errors {
+                outcome.items.push(ResultItem { kind: Msg::Error, head: file_name(f), detail: format!("Nicht neu geschrieben: {err}") });
             }
         }
+        self.set_status(Status::Success, format!("Übernommen: {} Dateien neu geschrieben.", result.rewritten));
+        self.recheck_review(&vault);
     }
 
-    /// Zeigt das Ergebnis der Schlusskontrolle. Ist der Export sauber und kein
-    /// Review offen, wird der Ordner freigegeben («PRUEFEN_» fällt weg).
-    fn finish_export(&mut self, findings: Vec<nema_core::audit::Finding>) {
-        let review_open = !self.review.is_empty();
-        let Some(outcome) = self.export_outcome.as_mut() else { return };
-        outcome.items.retain(|i| !i.head.starts_with(AUDIT_HEAD));
-        if findings.is_empty() {
-            outcome.items.push(ResultItem {
-                kind: Msg::Success,
-                head: format!("{AUDIT_HEAD}: sauber"),
-                detail: "In diesem Export wurden keine Namen aus deiner Liste gefunden.".into(),
-            });
-        } else {
-            for f in &findings {
-                outcome.items.push(ResultItem {
-                    kind: if f.level == nema_core::audit::Level::Fund { Msg::Error } else { Msg::Warning },
-                    head: format!("{AUDIT_HEAD}: {} – {}", f.level.as_str(), f.file.display()),
-                    detail: format!("{} — «{}»", f.location, f.what),
-                });
+    /// Ausgewählte Einträge als unbedenklich markieren (gilt für diesen Export).
+    fn mark_harmless(&mut self) {
+        let Some(vault) = self.fresh_vault() else { return };
+        let Some(review) = self.review.as_mut() else { return };
+        let n = review.mark_selected_harmless();
+        self.set_status(Status::Neutral, format!("{n} Einträge als unbedenklich markiert."));
+        self.recheck_review(&vault);
+    }
+
+    fn fresh_vault(&self) -> Option<ProjectVault> {
+        let id = self.vault.as_ref()?.id;
+        self.store.as_ref().and_then(|s| s.load_project(id).ok()).or_else(|| self.vault.clone())
+    }
+
+    /// Schlusskontrolle nach einem Review-Durchgang erneut ausführen.
+    fn recheck_review(&mut self, vault: &ProjectVault) {
+        if let Some(review) = self.review.as_mut() {
+            if let Err(e) = review.recheck(vault) {
+                self.set_status(Status::Error, format!("Schlusskontrolle fehlgeschlagen: {e}"));
+                return;
             }
         }
-        // Originale mit Text, der wie ein Code aussieht: selbst prüfen
-        if !findings.is_empty() || review_open || self.preexisting_codes {
-            return;
-        }
-        match runs::release_export(&outcome.folder) {
-            Ok(folder) => outcome.folder = folder,
-            Err(e) => outcome.items.push(ResultItem { kind: Msg::Error, head: AUDIT_HEAD.into(), detail: format!("Ordner nicht freigegeben: {e}") }),
+        self.finish_export();
+    }
+
+    /// Zeigt das Ergebnis der Schlusskontrolle. Ist nichts mehr offen, wird
+    /// der Ordner freigegeben («PRUEFEN_» fällt weg).
+    fn finish_export(&mut self) {
+        let Some(review) = self.review.as_mut() else { return };
+        let Some(outcome) = self.export_outcome.as_mut() else { return };
+        outcome.items.retain(|i| !i.head.starts_with(AUDIT_HEAD));
+        let findings = review.open_findings().count();
+        let open = review.open();
+        if open == 0 {
+            // bewusst keine Garantie: nur was in der Liste steht, wird gesucht
+            outcome.items.push(ResultItem {
+                kind: Msg::Success,
+                head: format!("{AUDIT_HEAD}: nichts gefunden"),
+                detail: "In diesem Export wurden keine Namen aus deiner Liste gefunden. Bilder, Handschrift und Namen, die nicht in der Liste stehen, prüft Nema nicht.".into(),
+            });
+            match runs::release_export(&outcome.folder) {
+                Ok(folder) => {
+                    review.moved_to(&folder);
+                    outcome.folder = folder;
+                }
+                Err(e) => outcome.items.push(ResultItem { kind: Msg::Error, head: AUDIT_HEAD.into(), detail: format!("Ordner nicht freigegeben: {e}") }),
+            }
+        } else {
+            let detail = if findings > 0 {
+                format!("{findings} Stelle(n) im Export enthalten noch Namen aus deiner Liste, dazu {} weitere Punkte zum Prüfen. Siehe Liste unten. Der Ordner bleibt mit «{}» markiert.", open - findings, runs::REVIEW_PREFIX)
+            } else {
+                format!("{open} Punkte zum Prüfen, siehe Liste unten. Der Ordner bleibt mit «{}» markiert, bis alle erledigt sind.", runs::REVIEW_PREFIX)
+            };
+            outcome.items.push(ResultItem { kind: if findings > 0 { Msg::Error } else { Msg::Warning }, head: format!("{AUDIT_HEAD}: noch offen"), detail });
         }
     }
 
@@ -796,58 +787,91 @@ fn outcome_view(ui: &mut Ui, p: &Palette, outcome: &Outcome, open_label: &str) -
     Button::secondary(open_label).icon(Icon::Folder).small().show(ui, p).clicked().then(|| outcome.folder.clone())
 }
 
-/// Mögliche Tippfehler-Varianten von Namen. Rückgabe: «Übernehmen» geklickt.
-fn review_view(ui: &mut Ui, p: &Palette, review: &mut [ReviewItem]) -> bool {
-    let n_sel = review.iter().filter(|r| r.selected).count();
-    let n_all = review.len();
+/// Was im Review geklickt wurde.
+#[derive(Clone, Copy, PartialEq)]
+enum ReviewAction {
+    None,
+    Replace,
+    Harmless,
+}
+
+/// Offene Punkte des Reviews: Quelle, Stelle, Vorschlag.
+fn review_view(ui: &mut Ui, p: &Palette, review: &mut nema_core::review::Review) -> ReviewAction {
+    use nema_core::review::Decision;
+    let open: Vec<usize> = (0..review.items.len()).filter(|&i| review.items[i].decision == Decision::Open).collect();
+    let done = review.items.len() - open.len();
+    let n_sel = open.iter().filter(|&&i| review.items[i].selected).count();
+    let mut action = ReviewAction::None;
+    if open.is_empty() {
+        widgets::muted(ui, p, format!("Review erledigt ({done} Punkte entschieden)."));
+        return action;
+    }
     widgets::message(
         ui,
         p,
         Msg::Warning,
-        &format!("{n_all} mögliche Tippfehler-Varianten von Namen gefunden. Prüfe sie: ausgewählte werden im Export auch ersetzt."),
+        &format!(
+            "{} Punkte zum Prüfen{}. «Ersetzen» setzt den vorgeschlagenen Code ein. «Unbedenklich» gilt nur für diesen Export und für diesen Namen in dieser Datei.",
+            open.len(),
+            if done > 0 { format!(" ({done} erledigt)") } else { String::new() }
+        ),
     );
-    let mut apply = false;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        ui.label(RichText::new(format!("{n_sel} von {n_all} ausgewählt")).font(widgets::body(13.0)).color(p.muted));
+        ui.label(RichText::new(format!("{n_sel} von {} ausgewählt", open.len())).font(widgets::body(13.0)).color(p.muted));
         if widgets::text_link(ui, p, "alle").clicked() {
-            review.iter_mut().for_each(|r| r.selected = true);
+            open.iter().for_each(|&i| review.items[i].selected = true);
         }
         if widgets::text_link(ui, p, "keine").clicked() {
-            review.iter_mut().for_each(|r| r.selected = false);
+            open.iter().for_each(|&i| review.items[i].selected = false);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            apply = Button::primary("Ausgewählte ersetzen").small().enabled(n_sel > 0).show(ui, p).clicked();
+            if Button::secondary("Als unbedenklich markieren").small().enabled(n_sel > 0).show(ui, p).clicked() {
+                action = ReviewAction::Harmless;
+            }
+            let can_replace = open.iter().any(|&i| review.items[i].selected && review.items[i].replacement.is_some());
+            if Button::primary("Ausgewählte ersetzen").small().enabled(can_replace).show(ui, p).clicked() {
+                action = ReviewAction::Replace;
+            }
         });
     });
     let cols = [
         Col::fixed("", 40.0),
-        Col::flex("Fundstelle", 1.6),
-        Col::flex("Kontext", 1.9),
-        Col::flex("Treffer → Ersetzung", 1.35),
-        Col::fixed("Ähnlichkeit", 100.0).right(),
+        Col::fixed("Quelle", 130.0),
+        Col::flex("Fundstelle", 1.3),
+        Col::flex("Kontext", 1.6),
+        Col::flex("Vorschlag", 1.5),
     ];
-    widgets::table(ui, p, &cols, review.len(), |ui, r, c| {
-        let item = &mut review[r];
+    widgets::table(ui, p, &cols, open.len(), |ui, r, c| {
+        let item = &mut review.items[open[r]];
         match c {
             0 => {
-                let label = format!("{} → {}", item.hit.matched, item.hit.replacement);
+                let label = format!("{} {}", item.source.label(), item.matched);
                 widgets::checkbox(ui, p, &mut item.selected, &label);
             }
-            1 => widgets::cell_wrap(ui, p, format!("{} · {}", file_name(&item.input), item.hit.location)),
-            2 => context_cell(ui, p, &item.hit.context, &item.hit.matched),
+            1 => widgets::cell_wrap(ui, p, item.source.label()),
+            2 => widgets::cell_wrap(ui, p, format!("{} · {}", file_name(&item.output), item.location)),
             3 => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(&item.hit.matched).font(widgets::body(14.0)).color(p.text));
-                    widgets::icon(ui, Icon::ArrowRight, p.muted);
-                    ui.label(RichText::new(&item.hit.replacement).font(widgets::semibold(14.0)).color(p.text));
-                });
+                if item.matched.is_empty() {
+                    widgets::cell_wrap(ui, p, item.context.clone());
+                } else {
+                    context_cell(ui, p, &item.context, &item.matched);
+                }
             }
-            _ => widgets::cell(ui, p, format!("{:.0} %", item.hit.similarity * 100.0)),
+            _ => match &item.replacement {
+                Some(repl) => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(&item.matched).font(widgets::body(14.0)).color(p.text));
+                        widgets::icon(ui, Icon::ArrowRight, p.muted);
+                        ui.label(RichText::new(repl).font(widgets::semibold(14.0)).color(p.text));
+                    });
+                }
+                None => widgets::cell(ui, p, "selbst prüfen"),
+            },
         }
     });
-    apply
+    action
 }
 
 /// Schritt unter dem Mauszeiger: über Schritt 3 → zurückholen, sonst anonymisieren.
