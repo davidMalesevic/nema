@@ -45,9 +45,43 @@ pub const MODE_CODES: &str = "\u{2}codes";
 /// ersetzen («max. 2 Punkte» bleibt, B1).
 pub const MODE_EXACT: &str = "\u{2}exakt";
 
+/// Erstes Zeichen eines Steuereintrags mit einem wahrscheinlichen
+/// Benutzernamen (`\u{3}nmuster` → Grundcode). Nicht automatisch ersetzt,
+/// nur im Review vorgeschlagen (A6).
+pub const USER_MARK: char = '\u{3}';
+
 /// Steuereintrag statt Suchtext?
 pub fn is_control(key: &str) -> bool {
-    key.starts_with(PAIR_MARK) || key.starts_with(MODE_MARK)
+    key.starts_with(PAIR_MARK) || key.starts_with(MODE_MARK) || key.starts_with(USER_MARK)
+}
+
+/// Wahrscheinliche Benutzernamen einer Person: `nmuster`, `n.muster`,
+/// `ninamuster`, `musternina`, `nina.muster`, `muster.nina`, `mustern`
+/// (erster Teil des Vornamens, Nachname ohne Leer- und Bindestriche). Kürzer
+/// als fünf Zeichen: weggelassen.
+pub fn usernames(first: &str, last: &str) -> Vec<String> {
+    let f: String = first.split([' ', '-']).find(|x| !x.is_empty()).unwrap_or("").to_string();
+    let l: String = last.split([' ', '-']).filter(|x| !x.is_empty()).collect();
+    let Some(i) = f.chars().next() else { return Vec::new() };
+    if l.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = [
+        format!("{i}{l}"),
+        format!("{i}.{l}"),
+        format!("{i}_{l}"),
+        format!("{f}{l}"),
+        format!("{l}{f}"),
+        format!("{f}.{l}"),
+        format!("{f}_{l}"),
+        format!("{l}.{f}"),
+        format!("{l}{i}"),
+    ]
+    .into_iter()
+    .filter(|u| u.chars().count() >= 5)
+    .collect();
+    out.dedup();
+    out
 }
 
 /// Ein Namenspaar aus dem Mapping.
@@ -117,7 +151,15 @@ pub fn anonymize_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
 /// «INF 24a» vorgeschlagen werden.
 pub fn person_mapping(vault: &ProjectVault, anonymize: bool) -> Vec<(String, String)> {
     if anonymize {
-        person_forward(vault)
+        let mut out = person_forward(vault);
+        // Benutzernamen nur für Personen mit eindeutigem vollem Namen
+        for (key, base) in person_pairs(vault) {
+            let Some((first, last)) = key.trim_start_matches(PAIR_MARK).split_once(PAIR_MARK) else { continue };
+            for u in usernames(first, last) {
+                out.push((format!("{USER_MARK}{u}"), base.clone()));
+            }
+        }
+        out
     } else {
         person_reverse(vault)
     }

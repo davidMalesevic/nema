@@ -320,10 +320,7 @@ fn common_dir(files: &[PathBuf]) -> Option<PathBuf> {
 /// Wurzel- oder Home-Verzeichnis), bleibt es flach, damit z.B. der eigene
 /// Benutzername nicht im Export steht. Doppelte Namen bekommen «_2», «_3» …
 pub fn output_paths(files: &[PathBuf], out_dir: &Path, mapping: &[(String, String)], suffix: &str) -> Vec<PathBuf> {
-    let home = dirs::home_dir();
-    let common = common_dir(files).filter(|c| {
-        c.components().any(|x| matches!(x, Component::Normal(_))) && !home.as_ref().is_some_and(|h| h.starts_with(c))
-    });
+    let common = output_base(files);
     let mut used: HashSet<String> = HashSet::new();
     // Liegt Quellcode im Lauf, bekommen auch die Ordner die Form für
     // Bezeichner: Paketnamen in `import`-Zeilen blieben sonst gültig nur mit
@@ -344,6 +341,13 @@ pub fn output_paths(files: &[PathBuf], out_dir: &Path, mapping: &[(String, Strin
             output_name_in(&dir, f, mapping, suffix, &mut used)
         })
         .collect()
+}
+
+/// Ordner, unter dem die Ordnerstruktur in den Export übernommen wird (siehe
+/// `output_paths`); None: flach.
+pub fn output_base(files: &[PathBuf]) -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    common_dir(files).filter(|c| c.components().any(|x| matches!(x, Component::Normal(_))) && !home.as_ref().is_some_and(|h| h.starts_with(c)))
 }
 
 /// Quellcode-Datei (Codes mit Unterstrich, kein Suffix im Namen)?

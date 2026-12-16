@@ -25,6 +25,7 @@ pub mod office;
 pub mod pdf;
 pub mod person;
 pub mod project;
+pub mod review;
 pub mod pseudonym;
 pub mod roster;
 pub mod runs;

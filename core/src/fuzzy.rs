@@ -10,9 +10,42 @@ pub const DEFAULT_THRESHOLD: f32 = 0.75;
 pub const MAX_DISTANCE: usize = 3;
 const MAX_HITS: usize = 200;
 
+/// Woher ein Vorschlag im Review kommt. Weitere Quellen (z.B. später ein
+/// lokales Modell) kommen hier dazu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// Tippfehler-Variante eines Namens («Müler»)
+    #[default]
+    Tippfehler,
+    /// Name, der auch ein Wort ist, klein geschrieben («max.», «zu lang»)
+    Kleinschreibung,
+    /// Wahrscheinlicher Benutzername («nmuster»)
+    Benutzername,
+    /// Fund der Schlusskontrolle im Export
+    Kontrolle,
+    /// Text im Original, der wie ein Code dieses Projekts aussieht
+    CodeImOriginal,
+    /// Datei liess sich für die Suche nicht lesen
+    NichtDurchsucht,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Tippfehler => "Tippfehler",
+            Source::Kleinschreibung => "Name als Wort",
+            Source::Benutzername => "Benutzername",
+            Source::Kontrolle => "Schlusskontrolle",
+            Source::CodeImOriginal => "Code im Original",
+            Source::NichtDurchsucht => "Nicht durchsucht",
+        }
+    }
+}
+
 /// Ein unscharfer Treffer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuzzyHit {
+    pub source: Source,
     /// tatsächlich gefundener Text im Dokument
     pub matched: String,
     /// zugehöriger echter Bezeichner aus der Namensliste
@@ -148,6 +181,7 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
                 continue;
             }
             let hit = FuzzyHit {
+                source: if word { Source::Kleinschreibung } else { Source::Tippfehler },
                 matched: cand.clone(),
                 identifier: ident.clone(),
                 replacement: repl.clone(),
@@ -156,6 +190,36 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
                 location: String::new(),
             };
             raw.push((sim, w, w + n, hit));
+        }
+    }
+
+    // wahrscheinliche Benutzernamen (A6): genau, ohne Gross-/Kleinschreibung,
+    // nur wo das exakte Matching nichts ersetzt
+    let users: Vec<(String, String)> = mapping
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix(crate::mapping::USER_MARK)?.to_string(), v.clone())))
+        .collect();
+    if let (false, Ok(user_matcher)) = (users.is_empty(), Matcher::cached(&users, true)) {
+        let replaced = exact.as_ref().map(|m| m.find_all(text)).unwrap_or_default();
+        for f in user_matcher.find_all(text) {
+            if replaced.iter().any(|r| r.start < f.end && r.end > f.start) {
+                continue;
+            }
+            let (ws, we) = (spans.partition_point(|s| s.1 <= f.start), spans.partition_point(|s| s.0 < f.end));
+            raw.push((
+                1.0,
+                ws,
+                we.max(ws + 1),
+                FuzzyHit {
+                    source: Source::Benutzername,
+                    matched: text[f.start..f.end].to_string(),
+                    identifier: f.key.clone(),
+                    replacement: f.repl.clone(),
+                    similarity: 1.0,
+                    context: context_around(text, f.start, f.end),
+                    location: String::new(),
+                },
+            ));
         }
     }
 

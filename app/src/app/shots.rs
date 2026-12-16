@@ -83,6 +83,7 @@ fn hit(location: &str, context: &str, matched: &str, replacement: &str, similari
         anonymize: true,
         selected: true,
         hit: FuzzyHit {
+            source: Default::default(),
             matched: matched.into(),
             identifier: replacement.into(),
             replacement: replacement.into(),

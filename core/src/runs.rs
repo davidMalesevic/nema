@@ -244,7 +244,7 @@ fn return_warnings(vault: &crate::project::ProjectVault, input: &Path, output: &
 
 /// Fehlermeldung fürs Protokoll. Die Meldungen der Formate nennen keine
 /// Dateiinhalte; Pfade kommen nur bei fehlender PDFium-Bibliothek vor.
-fn error_text(e: &FormatError) -> String {
+pub(crate) fn error_text(e: &FormatError) -> String {
     match e {
         FormatError::Zip(_) => "Datei ist beschädigt oder kein gültiges Archiv".to_string(),
         FormatError::Pdf(crate::pdf::PdfError::LibraryNotFound(_)) => "PDFium-Bibliothek nicht gefunden".to_string(),
