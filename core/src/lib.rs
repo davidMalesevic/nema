@@ -10,6 +10,7 @@
 //! - `formats`: zentrale Format-Tabelle (DOCX, PDF, Office, Text, ZIP)
 
 pub mod archive;
+pub mod audit;
 pub mod crypto;
 pub mod csv_import;
 pub mod docx;

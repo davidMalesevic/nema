@@ -60,6 +60,7 @@ fn demo_store(dir: &std::path::Path) -> VaultStore {
                 residuals: Vec::new(),
                 warnings: Vec::new(),
                 error: None,
+                audit_findings: 0,
             })
             .collect(),
     };
@@ -253,6 +254,10 @@ fn ablauf_mit_projektordner() {
     harness.run_steps(3);
     let export = harness.state().export_outcome.as_ref().expect("Export-Ergebnis").folder.clone();
     assert!(export.starts_with(docs.join("Nema/Für die KI")), "{}", export.display());
+    // Review offen (mögliche Tippfehler): Ordner bleibt zur Prüfung markiert
+    let export_name = export.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(!harness.state().review.is_empty());
+    assert!(export_name.starts_with(nema_core::runs::REVIEW_PREFIX), "{export_name}");
     let vault = harness.state().vault.clone().unwrap();
     let anna = vault.assignment_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().full();
     let out: Vec<PathBuf> = std::fs::read_dir(&export).unwrap().map(|e| e.unwrap().path()).collect();

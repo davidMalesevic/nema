@@ -65,6 +65,10 @@ pub struct RunEntry {
     /// Es gibt dann keine Ausgabe.
     #[serde(default)]
     pub error: Option<String>,
+    /// Anzahl Funde und Verdachtsfälle der Schlusskontrolle in dieser Datei
+    /// (nur die Zahl, nie der Text).
+    #[serde(default)]
+    pub audit_findings: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +84,55 @@ pub struct RunRecord {
 
 /// Namensanfang der Export-Ordner (neutral, ohne Bezeichnung).
 pub const EXPORT_FOLDER_PREFIX: &str = "Nema-Export";
+/// Vorsilbe, solange ein Export noch geprüft werden muss. Erst wenn die
+/// Schlusskontrolle nichts findet und kein Review offen ist (oder alle
+/// Restpunkte bestätigt sind), wird sie entfernt.
+pub const REVIEW_PREFIX: &str = "PRUEFEN_";
+
+/// Ergebnis eines Exports.
+pub struct Export {
+    pub record: RunRecord,
+    /// Export-Ordner, zunächst mit `REVIEW_PREFIX`
+    pub folder: PathBuf,
+    /// Tatsächliche Ausgabepfade je Eintrag (None: Datei fehlgeschlagen).
+    /// Nur im Arbeitsspeicher; im Protokoll stehen geschwärzte Pfade.
+    pub outputs: Vec<Option<PathBuf>>,
+    /// Ergebnis der Schlusskontrolle (Klartext nur im Arbeitsspeicher)
+    pub findings: Vec<crate::audit::Finding>,
+}
+
+/// Schlusskontrolle eines Export-Ordners.
+pub fn check_export(vault: &crate::project::ProjectVault, folder: &Path) -> std::io::Result<Vec<crate::audit::Finding>> {
+    crate::audit::check_folder(folder, &crate::audit::Needles::from_vault(vault))
+}
+
+/// Prüft einen Export-Ordner erneut (z.B. nach übernommenen Tippfehlern) und
+/// gibt ihn frei, wenn die Kontrolle nichts findet und kein Review offen ist.
+/// Rückgabe: aktueller Ordner und Funde.
+pub fn finalize_export(
+    vault: &crate::project::ProjectVault,
+    folder: &Path,
+    review_open: bool,
+) -> std::io::Result<(PathBuf, Vec<crate::audit::Finding>)> {
+    let findings = check_export(vault, folder)?;
+    if findings.is_empty() && !review_open {
+        return Ok((release_export(folder)?, findings));
+    }
+    Ok((folder.to_path_buf(), findings))
+}
+
+/// Gibt einen geprüften Export frei: entfernt `REVIEW_PREFIX` aus dem
+/// Ordnernamen. Rückgabe: neuer Pfad.
+pub fn release_export(folder: &Path) -> std::io::Result<PathBuf> {
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(rest) = name.strip_prefix(REVIEW_PREFIX) else { return Ok(folder.to_path_buf()) };
+    let target = folder.with_file_name(rest);
+    if target.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Ziel-Ordner existiert schon"));
+    }
+    std::fs::rename(folder, &target)?;
+    Ok(target)
+}
 
 /// Dateisystem-sicherer Ordnername aus einem Label.
 pub fn safe_folder_name(label: &str) -> String {
@@ -123,19 +176,18 @@ fn error_text(e: &FormatError) -> String {
     }
 }
 
-/// Exportiert Dateien anonymisiert in einen neuen Lauf-Ordner und loggt den Lauf.
-/// Rückgabe: (RunRecord, Ordnerpfad).
+/// Exportiert Dateien anonymisiert in einen neuen Lauf-Ordner
+/// (`PRUEFEN_Nema-Export_…`), prüft ihn mit der Schlusskontrolle und loggt den Lauf.
 pub fn export_anonymized(
     store: &VaultStore,
     project_id: Uuid,
     label: &str,
     files: &[PathBuf],
     out_root: &Path,
-) -> Result<(RunRecord, PathBuf), RunError> {
+) -> Result<Export, RunError> {
     let vault = store.load_project(project_id).map_err(|_| RunError::ProjectNotFound)?;
     let mapping = mapping::anonymize_mapping(&vault);
-    run_files(&RunParams {
-        store,
+    let (mut record, folder, outputs) = run_files(&RunParams {
         vault: &vault,
         label,
         files,
@@ -144,7 +196,20 @@ pub fn export_anonymized(
         mapping: &mapping,
         direction: RunDirection::Anonymize,
         suffix: "_anonym",
-    })
+    })?;
+    let findings = check_export(&vault, &folder)?;
+    for (entry, out) in record.entries.iter_mut().zip(&outputs) {
+        if let Some(rel) = out.as_ref().and_then(|o| o.strip_prefix(&folder).ok()) {
+            entry.audit_findings = findings.iter().filter(|f| f.file.starts_with(rel) || rel.starts_with(&f.file)).count();
+        }
+    }
+    store.log_run(&record)?;
+    Ok(Export { record, folder, outputs, findings })
+}
+
+fn log_and_return(store: &VaultStore, (record, folder, _): (RunRecord, PathBuf, Vec<Option<PathBuf>>)) -> Result<(RunRecord, PathBuf), RunError> {
+    store.log_run(&record)?;
+    Ok((record, folder))
 }
 
 /// De-anonymisiert alle unterstützten Dateien in einem Lauf-Ordner samt
@@ -163,8 +228,7 @@ pub fn deanonymize_folder(
     if files.is_empty() {
         return Err(RunError::NoDocuments(folder.display().to_string()));
     }
-    run_files(&RunParams {
-        store,
+    let r = run_files(&RunParams {
         vault: &vault,
         label,
         files: &files,
@@ -173,7 +237,8 @@ pub fn deanonymize_folder(
         mapping: &mapping,
         direction: RunDirection::Deanonymize,
         suffix: "_deanonym",
-    })
+    })?;
+    log_and_return(store, r)
 }
 
 /// De-anonymisiert einzelne Dateien (z.B. per Drag & Drop) in einen neuen
@@ -189,8 +254,7 @@ pub fn deanonymize_files(
     let mapping = mapping::deanonymize_mapping(&vault);
     // Für die Pfade im Protokoll: gemeinsamer Elternordner der Dateien.
     let common = common_parent(files);
-    run_files(&RunParams {
-        store,
+    let r = run_files(&RunParams {
         vault: &vault,
         label,
         files,
@@ -199,7 +263,8 @@ pub fn deanonymize_files(
         mapping: &mapping,
         direction: RunDirection::Deanonymize,
         suffix: "_deanonym",
-    })
+    })?;
+    log_and_return(store, r)
 }
 
 /// Längster gemeinsamer Elternordner aller Dateien.
@@ -265,7 +330,6 @@ fn rel_string(path: &Path, base: &Path) -> String {
 }
 
 struct RunParams<'a> {
-    store: &'a VaultStore,
     vault: &'a crate::project::ProjectVault,
     label: &'a str,
     files: &'a [PathBuf],
@@ -277,13 +341,14 @@ struct RunParams<'a> {
     suffix: &'a str,
 }
 
-fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf), RunError> {
-    let RunParams { store, vault, label, files, out_root, in_root, mapping, direction, suffix } = *p;
+/// Verarbeitet die Dateien eines Laufs. Protokolliert noch nicht.
+fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf, Vec<Option<PathBuf>>), RunError> {
+    let RunParams { vault, label, files, out_root, in_root, mapping, direction, suffix } = *p;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     // Der Export-Ordner geht an die KI: neutraler Name, die Bezeichnung steht nur im Protokoll.
     // Zurück (lokal, mit Klarnamen) darf der Ordner die Bezeichnung tragen.
     let folder_name = match direction {
-        RunDirection::Anonymize => format!("{EXPORT_FOLDER_PREFIX}_{stamp}"),
+        RunDirection::Anonymize => format!("{REVIEW_PREFIX}{EXPORT_FOLDER_PREFIX}_{stamp}"),
         RunDirection::Deanonymize => format!("{}_{}", safe_folder_name(label), stamp),
     };
     let folder = out_root.join(folder_name);
@@ -294,7 +359,9 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf), RunError> {
         RunDirection::Anonymize => formats::Options::ANONYMIZE,
         RunDirection::Deanonymize => formats::Options::DEANONYMIZE,
     };
+    let needles = crate::audit::Needles::from_vault(vault);
     let mut entries = Vec::new();
+    let mut written = Vec::new();
     for (f, out) in files.iter().zip(&outputs) {
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir)?;
@@ -318,28 +385,30 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf), RunError> {
                 (src, with_suffix)
             }
         };
+        written.push(error.is_none().then(|| out.clone()));
+        // Kein Klartext im Protokoll, auch wenn ein Name im Pfad stehen blieb
         entries.push(RunEntry {
-            source: logged_source,
-            output: logged_output,
+            source: crate::audit::redact_path(&logged_source, &needles),
+            output: crate::audit::redact_path(&logged_output, &needles),
             replacements: stats.replacements,
             replaced_tokens: tokens,
             residuals: stats.residual_matches,
             warnings: stats.warnings,
             error,
+            audit_findings: 0,
         });
     }
 
     let record = RunRecord {
         id: Uuid::new_v4(),
         project_id: vault.id,
-        project_name: vault.name.clone(),
-        label: label.to_string(),
+        project_name: crate::audit::redact_text(&vault.name, &needles),
+        label: crate::audit::redact_text(label, &needles),
         direction,
         created_at: Utc::now(),
         entries,
     };
-    store.log_run(&record)?;
-    Ok((record, folder))
+    Ok((record, folder, written))
 }
 
 #[cfg(test)]
@@ -399,7 +468,8 @@ mod tests {
 
         let out_root = tmp("export");
         std::fs::create_dir_all(&out_root).unwrap();
-        let (record, folder) = export_anonymized(&store, pid, "Klassenarbeit 1", std::slice::from_ref(&f1), &out_root).unwrap();
+        let Export { record, folder, findings, .. } = export_anonymized(&store, pid, "Klassenarbeit 1", std::slice::from_ref(&f1), &out_root).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(record.direction, RunDirection::Anonymize);
         assert_eq!(record.entries.len(), 1);
         assert_eq!(record.entries[0].replacements, 1);
@@ -447,9 +517,15 @@ mod tests {
         let out_root = tmp("export");
         std::fs::create_dir_all(&out_root).unwrap();
 
-        let (record, folder) = export_anonymized(&store, pid, "INF 24a Müller", std::slice::from_ref(&f1), &out_root).unwrap();
+        let Export { record, folder, findings, .. } = export_anonymized(&store, pid, "INF 24a Müller", std::slice::from_ref(&f1), &out_root).unwrap();
+        // zuerst zur Prüfung markiert, erst nach sauberer Kontrolle freigegeben
+        assert!(folder.file_name().unwrap().to_string_lossy().starts_with(&format!("{REVIEW_PREFIX}{EXPORT_FOLDER_PREFIX}")));
+        assert!(findings.is_empty(), "{findings:?}");
+        let folder = release_export(&folder).unwrap();
         let folder_name = folder.file_name().unwrap().to_string_lossy().to_string();
         assert!(folder_name.starts_with(EXPORT_FOLDER_PREFIX), "{folder_name}");
+        // Bezeichnung mit Namen kommt nicht ins Protokoll
+        assert!(!record.label.contains("Müller"), "{}", record.label);
         assert!(!folder_name.contains("INF") && !folder_name.contains("Müller"), "{folder_name}");
         let names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![format!("{}_{}_anonym.docx", a.last_name, a.first_name)]);
@@ -487,7 +563,7 @@ mod tests {
         std::fs::write(&f3, "Name;Note\nMüller, Anna;5.5\n").unwrap();
         let out_root = tmp("export");
         let files = vec![f1, f2, f3];
-        let (rec, folder) = export_anonymized(&store, pid, "Moodle", &files, &out_root).unwrap();
+        let Export { record: rec, folder, .. } = export_anonymized(&store, pid, "Moodle", &files, &out_root).unwrap();
         assert_eq!(rec.entries.len(), 3);
         let vault = store.load_project(pid).unwrap();
         let a = vault.assignment_for(vault.persons[0].id).unwrap().clone();

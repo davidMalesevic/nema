@@ -582,7 +582,9 @@ fn sanitize_part(name: &str, xml: &str, kind: OfficeKind, authors: &mut Authors)
         OfficeKind::Odf if name.ends_with(".xml") => {
             // Kommentare und Änderungsverfolgung: Autor, Initialen, Datum
             out = neutralize_element_names(&out, "creator", authors);
-            out = remove_elements(&out, &["dc:date"]);
+            // dc:date verlangt office:change-info: neutralisieren statt entfernen
+            static DC_DATE: OnceLock<Regex> = OnceLock::new();
+            out = re(&DC_DATE, r"(?s)<dc:date>[^<]*</dc:date>").replace_all(&out, "<dc:date>2000-01-01T00:00:00</dc:date>").into_owned();
             static INITIALS: OnceLock<Regex> = OnceLock::new();
             out = re(&INITIALS, r"(?s)<meta:creator-initials>[^<]*</meta:creator-initials>").replace_all(&out, "").into_owned();
             out = neutralize_local_paths(&out, "xlink:href");

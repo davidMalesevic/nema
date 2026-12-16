@@ -22,7 +22,8 @@ fn c7_broken_file_does_not_abort_run() {
     std::fs::write(&bad, b"kein zip").unwrap();
     let out_root = d.join("out");
     let res = runs::export_anonymized(&store, vault.id, "Lauf", &[good, bad], &out_root);
-    let (rec, folder) = res.expect("Lauf läuft trotz defekter Datei durch");
+    let runs::Export { record: rec, folder, .. } = res.expect("Lauf läuft trotz defekter Datei durch");
+    assert!(rec.entries[1].error.is_some(), "Fehler pro Datei protokolliert");
     assert_eq!(rec.entries.len(), 2);
     assert!(folder.join("a_gut_anonym.docx").exists());
     assert!(!folder.join("b_kaputt_anonym.docx").exists(), "unfertige Ausgabe gelöscht");

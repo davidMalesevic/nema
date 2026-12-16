@@ -14,6 +14,9 @@ pub(super) struct DocItem {
 }
 
 /// Ergebnis eines Laufs, direkt unter dem Schritt angezeigt.
+/// Anfang der Ergebniszeilen der Schlusskontrolle.
+const AUDIT_HEAD: &str = "Schlusskontrolle";
+
 pub(super) struct Outcome {
     pub folder: PathBuf,
     pub items: Vec<ResultItem>,
@@ -386,7 +389,7 @@ impl App {
         let label = if self.run_label.trim().is_empty() { vault.name.clone() } else { self.run_label.trim().to_string() };
         self.review.clear();
         match runs::export_anonymized(&store, vault.id, &label, &files, &dirs.for_ai) {
-            Ok((rec, folder)) => {
+            Ok(runs::Export { record: rec, folder, outputs, findings }) => {
                 let mut items = Vec::new();
                 let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
                 let residuals = rec.entries.iter().any(|e| !e.residuals.is_empty());
@@ -394,19 +397,25 @@ impl App {
                 let person_tokens: Vec<String> = mapping::person_mapping(vault, true).into_iter().map(|(_, v)| v).collect();
                 let no_person = rec.entries.iter().filter(|e| !e.replaced_tokens.iter().any(|t| person_tokens.contains(t))).count();
                 let summary = format!("{} Dateien, {} Ersetzungen  →  {}", rec.entries.len(), total, widgets::display_path(&folder));
-                let ok = !residuals && no_person == 0;
+                let failed = rec.entries.iter().filter(|e| e.error.is_some()).count();
+                let ok = !residuals && no_person == 0 && findings.is_empty() && failed == 0;
                 items.push(ResultItem {
                     kind: if ok { Msg::Success } else { Msg::Warning },
-                    head: if ok { "Fertig — der Export-Ordner enthält nur Pseudonyme.".into() } else { "Fertig, aber bitte prüfen, bevor du den Ordner weitergibst.".into() },
+                    head: if ok { "Fertig.".into() } else { "Fertig, aber bitte prüfen, bevor du den Ordner weitergibst.".into() },
                     detail: summary,
                 });
-                for e in &rec.entries {
+                for (e, out) in rec.entries.iter().zip(&outputs) {
+                    if let Some(err) = &e.error {
+                        let head = out.as_deref().map_or_else(|| e.source.clone(), file_name);
+                        items.push(ResultItem { kind: Msg::Error, head, detail: format!("Nicht verarbeitet: {err}") });
+                        continue;
+                    }
                     let mut notes = Vec::new();
                     if !e.replaced_tokens.iter().any(|t| person_tokens.contains(t)) {
                         notes.push(NO_PERSON_WARNING.to_string());
                     }
                     if !e.residuals.is_empty() {
-                        notes.push(format!("ACHTUNG {} Treffer stehen noch im Text: {}", e.residuals.len(), e.residuals.join(", ")));
+                        notes.push(format!("ACHTUNG {} Platzhalter stehen nicht im erkannten Text: {}", e.residuals.len(), e.residuals.join(", ")));
                     }
                     notes.extend(e.warnings.iter().cloned());
                     if !notes.is_empty() {
@@ -419,19 +428,21 @@ impl App {
                 }
                 // Tippfehler-Varianten zum Prüfen (nur Personen, nicht Klassen und Begriffe)
                 let mapping = mapping::person_mapping(vault, true);
-                for (f, entry) in files.iter().zip(&rec.entries) {
+                for (f, out) in files.iter().zip(&outputs) {
+                    let Some(out) = out else { continue };
                     if let Ok(hits) = formats::scan_fuzzy(f, &mapping) {
                         for hit in hits {
-                            self.review.push(ReviewItem { input: f.clone(), output: folder.join(&entry.output), anonymize: true, hit, selected: true });
+                            self.review.push(ReviewItem { input: f.clone(), output: out.clone(), anonymize: true, hit, selected: true });
                         }
                     }
                 }
                 if !self.review.is_empty() {
                     status.push_str(&format!(", {} mögliche Tippfehler zu prüfen", self.review.len()));
                 }
-                let warn = no_person > 0 || residuals || !self.review.is_empty();
+                let warn = no_person > 0 || residuals || failed > 0 || !findings.is_empty() || !self.review.is_empty();
                 self.set_status(if warn { Status::Warning } else { Status::Success }, status);
                 self.export_outcome = Some(Outcome { folder, items });
+                self.finish_export(findings);
             }
             Err(e) => self.set_status(Status::Error, format!("Anonymisieren fehlgeschlagen: {e}")),
         }
@@ -474,6 +485,43 @@ impl App {
         // übernommene Treffer aus der Liste entfernen
         self.review.retain(|r| !r.selected);
         self.set_status(Status::Success, format!("Tippfehler übernommen: {applied} Dateien neu geschrieben."));
+        // erneut kontrollieren, danach evtl. freigeben
+        if let Some(folder) = self.export_outcome.as_ref().map(|o| o.folder.clone()) {
+            match runs::check_export(&vault, &folder) {
+                Ok(findings) => self.finish_export(findings),
+                Err(e) => self.set_status(Status::Error, format!("Schlusskontrolle fehlgeschlagen: {e}")),
+            }
+        }
+    }
+
+    /// Zeigt das Ergebnis der Schlusskontrolle. Ist der Export sauber und kein
+    /// Review offen, wird der Ordner freigegeben («PRUEFEN_» fällt weg).
+    fn finish_export(&mut self, findings: Vec<nema_core::audit::Finding>) {
+        let review_open = !self.review.is_empty();
+        let Some(outcome) = self.export_outcome.as_mut() else { return };
+        outcome.items.retain(|i| !i.head.starts_with(AUDIT_HEAD));
+        if findings.is_empty() {
+            outcome.items.push(ResultItem {
+                kind: Msg::Success,
+                head: format!("{AUDIT_HEAD}: sauber"),
+                detail: "In diesem Export wurden keine Namen aus deiner Liste gefunden.".into(),
+            });
+        } else {
+            for f in &findings {
+                outcome.items.push(ResultItem {
+                    kind: if f.level == nema_core::audit::Level::Fund { Msg::Error } else { Msg::Warning },
+                    head: format!("{AUDIT_HEAD}: {} – {}", f.level.as_str(), f.file.display()),
+                    detail: format!("{} — «{}»", f.location, f.what),
+                });
+            }
+        }
+        if !findings.is_empty() || review_open {
+            return;
+        }
+        match runs::release_export(&outcome.folder) {
+            Ok(folder) => outcome.folder = folder,
+            Err(e) => outcome.items.push(ResultItem { kind: Msg::Error, head: AUDIT_HEAD.into(), detail: format!("Ordner nicht freigegeben: {e}") }),
+        }
     }
 
     // ------------------------------------------------------------ Schritt 3
