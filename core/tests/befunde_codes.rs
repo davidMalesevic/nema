@@ -20,17 +20,23 @@ fn c6_placeholders_differ_between_projects() {
     roster.add_term("Berufsschule Beispielstadt").unwrap();
 
     let text = "INF 24a, Berufsschule Beispielstadt, Matrikel 123456";
-    let mut results = Vec::new();
-    for name in ["Projekt A", "Projekt B"] {
-        let mut v = ProjectVault::new(name);
-        v.link_class(class, &roster);
-        results.push(apply_to_text(text, &anonymize_mapping(&v)));
-    }
     let words = |s: &str| s.split([' ', ',']).filter(|w| w.contains('-')).map(str::to_string).collect::<Vec<_>>();
-    let (a, b) = (words(&results[0]), words(&results[1]));
-    assert_eq!(a.len(), 3, "{a:?}");
-    for (x, y) in a.iter().zip(&b) {
-        assert_ne!(x, y, "gleicher Platzhalter in zwei Projekten: {a:?} / {b:?}");
+    // Codes sind zufällig: zwei Projekte können zufällig denselben ziehen
+    // (1 zu 529). Geprüft wird darum über zehn Projekte, dass die Codes
+    // je Art nicht immer gleich sind (in 0.1.6 waren sie es).
+    let results: Vec<Vec<String>> = (0..10)
+        .map(|i| {
+            let mut v = ProjectVault::new(&format!("Projekt {i}"));
+            v.link_class(class, &roster);
+            words(&apply_to_text(text, &anonymize_mapping(&v)))
+        })
+        .collect();
+    for kind in 0..3 {
+        assert_eq!(results[0].len(), 3, "{:?}", results[0]);
+        let mut distinct: Vec<&String> = results.iter().map(|r| &r[kind]).collect();
+        distinct.sort();
+        distinct.dedup();
+        assert!(distinct.len() >= 5, "Platzhalter wiederholen sich über Projekte: {results:?}");
     }
 }
 
