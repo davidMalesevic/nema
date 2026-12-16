@@ -40,6 +40,38 @@ pub enum StoreError {
     InvalidState(String),
     #[error("Schlüssel im Schlüsselbund passt nicht zu diesem Tresor")]
     KeychainMismatch,
+    #[error("Dieses Projekt wurde mit einer neueren Version von Nema gespeichert (Format {found}, diese Version kennt {supported}). Bitte Nema aktualisieren. Die Datei bleibt unverändert.")]
+    NewerVersion { found: u32, supported: u32 },
+}
+
+/// Schreibt eine Datei atomar: temporäre Datei im selben Ordner, auf die
+/// Platte zwingen (`sync_all`), dann umbenennen. Ein Absturz mittendrin lässt
+/// die alte Datei unversehrt. `rename` ersetzt eine bestehende Datei auch
+/// unter Windows (MoveFileExW mit MOVEFILE_REPLACE_EXISTING).
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut rnd = [0u8; 6];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
+    let tmp = dir.join(format!(".{name}.{}.tmp", hex::encode(rnd)));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        // Umbenennung selbst dauerhaft machen (nur Unix; unter Windows nicht nötig)
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,7 +166,7 @@ impl VaultStore {
             verifier: Some(verifier),
             wrapped_key: Some(wrapped_key),
         };
-        std::fs::write(dir.join(KEY_META), serde_json::to_vec_pretty(&meta)?)?;
+        write_atomic(&dir.join(KEY_META), &serde_json::to_vec_pretty(&meta)?)?;
         let store = Self { dir: dir.to_path_buf(), key, mode };
         store.save_index(&[])?;
         Ok(store)
@@ -215,7 +247,7 @@ impl VaultStore {
                 continue;
             }
             if let Ok(v) = crypto::open_json::<serde_json::Value>(stale, &data) {
-                std::fs::write(f, crypto::seal_json(&self.key, &v)?)?;
+                write_atomic(f, &crypto::seal_json(&self.key, &v)?)?;
                 n += 1;
             }
         }
@@ -249,7 +281,7 @@ impl VaultStore {
     }
 
     fn save_index(&self, list: &[ProjectMeta]) -> Result<(), StoreError> {
-        std::fs::write(self.index_path(), crypto::seal_json(&self.key, list)?)?;
+        write_atomic(&self.index_path(), &crypto::seal_json(&self.key, list)?)?;
         Ok(())
     }
 
@@ -267,19 +299,50 @@ impl VaultStore {
         Ok(vault)
     }
 
+    /// Sicherungskopie einer Projektdatei vor der Umstellung (verschlüsselt,
+    /// unverändert).
+    fn backup_path(&self, id: Uuid, version: u32) -> PathBuf {
+        self.dir.join(PROJECTS_DIR).join(format!("{id}.v{version}-sicherung.nema"))
+    }
+
+    /// Speichert ein Projekt atomar. Eine Datei, die eine neuere Version von
+    /// Nema geschrieben hat, wird nicht überschrieben.
     pub fn save_project(&self, vault: &ProjectVault) -> Result<(), StoreError> {
-        std::fs::write(self.project_path(vault.id), crypto::seal_json(&self.key, vault)?)?;
+        let path = self.project_path(vault.id);
+        if let Ok(data) = std::fs::read(&path) {
+            if let Ok(v) = crypto::open_json::<serde_json::Value>(&self.key, &data) {
+                check_version(&v)?;
+            }
+        }
+        check_version(&serde_json::to_value(vault)?)?;
+        write_atomic(&path, &crypto::seal_json(&self.key, vault)?)?;
         Ok(())
     }
 
+    /// Lädt ein Projekt. Projekte aus einer älteren Version werden umgestellt
+    /// (Codes kommen dazu); vorher wird die Datei unverändert gesichert.
     pub fn load_project(&self, id: Uuid) -> Result<ProjectVault, StoreError> {
         let data = std::fs::read(self.project_path(id))
             .map_err(|_| StoreError::NotFound(id.to_string()))?;
-        Ok(crypto::open_json(&self.key, &data)?)
+        let value: serde_json::Value = crypto::open_json(&self.key, &data)?;
+        check_version(&value)?;
+        let mut vault: ProjectVault = serde_json::from_value(value)?;
+        if vault.version < crate::project::CURRENT_VERSION {
+            let backup = self.backup_path(id, vault.version);
+            if !backup.exists() {
+                write_atomic(&backup, &data)?;
+            }
+            vault.migrate();
+            self.save_project(&vault)?;
+        }
+        Ok(vault)
     }
 
     pub fn delete_project(&self, id: Uuid) -> Result<(), StoreError> {
         let _ = std::fs::remove_file(self.project_path(id));
+        for v in 0..crate::project::CURRENT_VERSION {
+            let _ = std::fs::remove_file(self.backup_path(id, v));
+        }
         let mut list = self.list_projects()?;
         list.retain(|m| m.id != id);
         self.save_index(&list)?;
@@ -303,7 +366,7 @@ impl VaultStore {
     }
 
     pub fn save_roster(&self, roster: &crate::roster::Roster) -> Result<(), StoreError> {
-        std::fs::write(self.roster_path(), crypto::seal_json(&self.key, roster)?)?;
+        write_atomic(&self.roster_path(), &crypto::seal_json(&self.key, roster)?)?;
         Ok(())
     }
 
@@ -317,7 +380,7 @@ impl VaultStore {
     pub fn log_run(&self, run: &crate::runs::RunRecord) -> Result<(), StoreError> {
         let mut runs = self.list_runs()?;
         runs.push(run.clone());
-        std::fs::write(self.runs_path(), crypto::seal_json(&self.key, &runs)?)?;
+        write_atomic(&self.runs_path(), &crypto::seal_json(&self.key, &runs)?)?;
         Ok(())
     }
 
@@ -330,6 +393,16 @@ impl VaultStore {
         let data = std::fs::read(p)?;
         Ok(crypto::open_json(&self.key, &data)?)
     }
+}
+
+/// Lehnt Projektdateien ab, die eine neuere Version geschrieben hat.
+fn check_version(v: &serde_json::Value) -> Result<(), StoreError> {
+    let found = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let supported = crate::project::CURRENT_VERSION;
+    if found > supported {
+        return Err(StoreError::NewerVersion { found, supported });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -348,7 +421,7 @@ mod tests {
         let mut vault = store.create_project("Mathe 10a").unwrap();
         vault.persons.push(Person::new("Anna", "Müller"));
         vault.persons.push(Person::new("Ben", "Schulz"));
-        vault.ensure_pseudonyms();
+        vault.sync_codes().unwrap();
         store.save_project(&vault).unwrap();
         let id = vault.id;
         drop(store);
@@ -360,13 +433,15 @@ mod tests {
 
         let loaded = store2.load_project(id).unwrap();
         assert_eq!(loaded.persons.len(), 2);
-        assert_eq!(loaded.pseudonyms.len(), 2);
-
-        // Pseudonyme deterministisch: nach Neuvergabe identisch
+        assert!(loaded.pseudonyms.is_empty(), "neue Projekte ohne erfundene Namen");
+        // Codes gespeichert und stabil
+        assert_eq!(loaded.placeholders, vault.placeholders);
         let mut again = loaded.clone();
-        again.pseudonyms.clear();
-        again.ensure_pseudonyms();
-        assert_eq!(again.pseudonyms, loaded.pseudonyms);
+        assert!(!again.sync_codes().unwrap());
+        assert_eq!(again.code_for(loaded.persons[0].id), vault.code_for(vault.persons[0].id));
+        // keine temporären Dateien zurückgelassen
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join(PROJECTS_DIR)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty());
 
         // Auf Platte steht kein Klarname
         let raw = std::fs::read(dir.join(PROJECTS_DIR).join(format!("{id}.nema"))).unwrap();
@@ -379,6 +454,81 @@ mod tests {
         store2.delete_project(id).unwrap();
         assert!(store2.list_projects().unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Projekt aus Version 1: wird gesichert, umgestellt, behält seine
+    /// erfundenen Namen und alten Platzhalter für den Rückweg.
+    #[test]
+    fn old_project_is_backed_up_and_migrated() {
+        let dir = tmpdir();
+        let store = VaultStore::init(&dir, false, Some("passwort-123")).unwrap();
+        let vault = store.create_project("Alt").unwrap();
+        let mut p = Person::new("Anna", "Müller");
+        p.matriculation = Some("M-17".into());
+        let pid = p.id;
+        // Datei wie von 0.1.6 geschrieben
+        let mut json = serde_json::to_value(&vault).unwrap();
+        let o = json.as_object_mut().unwrap();
+        o.insert("version".into(), 1.into());
+        o.remove("placeholders");
+        o.insert("persons".into(), serde_json::to_value(vec![p]).unwrap());
+        o.insert("pseudonyms".into(), serde_json::json!([{"person_id": pid, "first_name": "Vera", "last_name": "Lindner"}]));
+        o.insert("terms".into(), serde_json::json!([{"text": "INF 24a", "replacement": "KL-B399E2", "active": true}]));
+        let path = dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id));
+        let old_bytes = crypto::seal_json(&store.key, &json).unwrap();
+        std::fs::write(&path, &old_bytes).unwrap();
+
+        let loaded = store.load_project(vault.id).unwrap();
+        assert_eq!(loaded.version, crate::project::CURRENT_VERSION);
+        assert!(loaded.code_for(pid).is_some());
+        assert_eq!(loaded.pseudonyms.len(), 1, "erfundene Namen bleiben für den Rückweg");
+        assert!(loaded.terms.is_empty());
+        let rev = crate::mapping::deanonymize_mapping(&loaded);
+        let back = crate::mapping::apply_to_text(&format!("Vera Lindner, KL-B399E2, {}", crate::mapping::legacy_matriculation(pid)), &rev);
+        assert_eq!(back, "Anna Müller, INF 24a, M-17");
+        let fwd = crate::mapping::anonymize_mapping(&loaded);
+        let legacy_pn = crate::mapping::legacy_matriculation(pid);
+        assert!(fwd.iter().all(|(_, c)| !c.contains("Vera") && c != "KL-B399E2" && *c != legacy_pn), "neue Exporte nur mit Codes: {fwd:?}");
+        // Sicherung: unverändert, verschlüsselt
+        let backup = std::fs::read(store.backup_path(vault.id, 1)).unwrap();
+        assert_eq!(backup, old_bytes);
+        assert!(!String::from_utf8_lossy(&backup).contains("Müller"));
+        // Auf Platte jetzt Version 2
+        let reloaded: serde_json::Value = crypto::open_json(&store.key, &std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reloaded["version"], crate::project::CURRENT_VERSION);
+        store.delete_project(vault.id).unwrap();
+        assert!(!store.backup_path(vault.id, 1).exists(), "Sicherung mitgelöscht");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eine Datei einer neueren Version wird weder geladen noch überschrieben.
+    #[test]
+    fn newer_project_version_rejected() {
+        let dir = tmpdir();
+        let store = VaultStore::init(&dir, false, Some("passwort-123")).unwrap();
+        let vault = store.create_project("Neu").unwrap();
+        let mut json = serde_json::to_value(&vault).unwrap();
+        json["version"] = (crate::project::CURRENT_VERSION + 1).into();
+        json["zukunft"] = "unbekanntes Feld".into();
+        let path = dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id));
+        let bytes = crypto::seal_json(&store.key, &json).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(store.load_project(vault.id), Err(StoreError::NewerVersion { .. })));
+        assert!(matches!(store.save_project(&vault), Err(StoreError::NewerVersion { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "Datei unverändert");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.nema");
+        write_atomic(&f, b"alt").unwrap();
+        write_atomic(&f, b"neu").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"neu");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "keine temporäre Datei übrig");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

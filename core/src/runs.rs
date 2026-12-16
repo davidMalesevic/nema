@@ -28,6 +28,15 @@ pub enum RunError {
     ProjectNotFound,
     #[error("kein unterstütztes Dokument in {0}")]
     NoDocuments(String),
+    #[error(transparent)]
+    Codes(#[from] crate::pseudonym::CodeError),
+}
+
+fn load(store: &VaultStore, id: Uuid) -> Result<crate::project::ProjectVault, RunError> {
+    store.load_project(id).map_err(|e| match e {
+        StoreError::NotFound(_) => RunError::ProjectNotFound,
+        other => RunError::Store(other),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +194,15 @@ pub fn export_anonymized(
     files: &[PathBuf],
     out_root: &Path,
 ) -> Result<Export, RunError> {
-    let vault = store.load_project(project_id).map_err(|_| RunError::ProjectNotFound)?;
+    let mut vault = load(store, project_id)?;
+    // Zuerst speichern, dann exportieren: Keine Datei mit Codes schreiben, die
+    // nicht schon im Tresor stehen. Schlägt das Speichern fehl, bricht der
+    // Export ab.
+    if vault.sync_codes()? {
+        store.save_project(&vault)?;
+    }
     let mapping = mapping::anonymize_mapping(&vault);
+    debug_assert!(mapping.iter().all(|(_, code)| vault.placeholders.iter().any(|p| &p.code == code)));
     let (mut record, folder, outputs) = run_files(&RunParams {
         vault: &vault,
         label,
@@ -222,7 +238,7 @@ pub fn deanonymize_folder(
     folder: &Path,
     out_dir: &Path,
 ) -> Result<(RunRecord, PathBuf), RunError> {
-    let vault = store.load_project(project_id).map_err(|_| RunError::ProjectNotFound)?;
+    let vault = load(store, project_id)?;
     let mapping = mapping::deanonymize_mapping(&vault);
     let files = collect_supported(folder)?;
     if files.is_empty() {
@@ -250,7 +266,7 @@ pub fn deanonymize_files(
     files: &[PathBuf],
     out_dir: &Path,
 ) -> Result<(RunRecord, PathBuf), RunError> {
-    let vault = store.load_project(project_id).map_err(|_| RunError::ProjectNotFound)?;
+    let vault = load(store, project_id)?;
     let mapping = mapping::deanonymize_mapping(&vault);
     // Für die Pfade im Protokoll: gemeinsamer Elternordner der Dateien.
     let common = common_parent(files);
@@ -446,13 +462,14 @@ mod tests {
         s
     }
 
+    /// Tresor mit einer Person; Rückgabe enthält ihren Grundcode.
     fn setup() -> (PathBuf, VaultStore, Uuid, String) {
         let dir = tmp("vault");
         let store = VaultStore::init(&dir, false, Some("passwort-123")).unwrap();
         let mut vault = store.create_project("Mathe 10a").unwrap();
         vault.persons.push(Person::new("Anna", "Müller"));
-        vault.ensure_pseudonyms();
-        let pseudo = vault.assignment_for(vault.persons[0].id).unwrap().full();
+        vault.sync_codes().unwrap();
+        let pseudo = vault.code_for(vault.persons[0].id).unwrap().to_string();
         store.save_project(&vault).unwrap();
         let id = vault.id;
         (dir, store, id, pseudo)
@@ -509,7 +526,7 @@ mod tests {
     fn export_hides_names_in_file_and_folder_names() {
         let (dir, store, pid, _) = setup();
         let vault = store.load_project(pid).unwrap();
-        let a = vault.assignment_for(vault.persons[0].id).unwrap().clone();
+        let a = vault.code_for(vault.persons[0].id).unwrap().to_string();
         let work = tmp("work");
         std::fs::create_dir_all(&work).unwrap();
         let f1 = work.join("Müller_Anna.docx");
@@ -528,7 +545,7 @@ mod tests {
         assert!(!record.label.contains("Müller"), "{}", record.label);
         assert!(!folder_name.contains("INF") && !folder_name.contains("Müller"), "{folder_name}");
         let names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(names, vec![format!("{}_{}_anonym.docx", a.last_name, a.first_name)]);
+        assert_eq!(names, vec![format!("{a}-NN_{a}-VN_anonym.docx")]);
         assert!(!record.entries[0].source.contains("Müller") && !record.entries[0].output.contains("Müller"));
 
         // zurück: Dateiname und Inhalt tragen wieder den echten Namen, das Protokoll nicht
@@ -566,13 +583,13 @@ mod tests {
         let Export { record: rec, folder, .. } = export_anonymized(&store, pid, "Moodle", &files, &out_root).unwrap();
         assert_eq!(rec.entries.len(), 3);
         let vault = store.load_project(pid).unwrap();
-        let a = vault.assignment_for(vault.persons[0].id).unwrap().clone();
+        let a = vault.code_for(vault.persons[0].id).unwrap().to_string();
         let anon_dir = folder.join(format!("{}_1_assignsubmission_file_", pseudo));
         let md = std::fs::read_to_string(anon_dir.join("Abgabe_anonym.md")).unwrap();
         assert_eq!(md, format!("# Abgabe von {pseudo}\n"));
         assert!(folder.join("Gast_2_assignsubmission_file_/Abgabe_anonym.md").exists(), "zweite Abgabe überschreibt die erste nicht");
         let csv = std::fs::read_to_string(folder.join("Gast_2_assignsubmission_file_/bewertung_anonym.csv")).unwrap();
-        assert!(csv.contains(&a.last_first()) && !csv.contains("Müller"), "{csv}");
+        assert!(csv.contains(&format!("{a}-NNVN")) && !csv.contains("Müller"), "{csv}");
         // Protokoll: relative Pfade, nur Pseudonyme; Tokens erkannt (Gross-/Kleinschreibung egal)
         assert_eq!(rec.entries[0].output, format!("{pseudo}_1_assignsubmission_file_/Abgabe_anonym.md"));
         assert_eq!(rec.entries[0].source, format!("{pseudo}_1_assignsubmission_file_/Abgabe.md"));

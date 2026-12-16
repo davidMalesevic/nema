@@ -259,7 +259,7 @@ fn ablauf_mit_projektordner() {
     assert!(!harness.state().review.is_empty());
     assert!(export_name.starts_with(nema_core::runs::REVIEW_PREFIX), "{export_name}");
     let vault = harness.state().vault.clone().unwrap();
-    let anna = vault.assignment_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().full();
+    let anna = vault.code_for(vault.persons.iter().find(|p| p.last_name == "Müller").unwrap().id).unwrap().to_string();
     let out: Vec<PathBuf> = std::fs::read_dir(&export).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(out.len(), 2);
     let a_out = out.iter().find(|p| p.extension().unwrap() == "txt").unwrap();

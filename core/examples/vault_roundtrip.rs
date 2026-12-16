@@ -17,7 +17,7 @@ fn main() {
     let mut vault = store.create_project("Mathe 10a").expect("projekt anlegen");
     vault.persons.push(Person::new("Anna", "Müller"));
     vault.persons.push(Person::new("Ben", "Schulz"));
-    vault.ensure_pseudonyms();
+    vault.sync_codes().expect("Codes");
     store.save_project(&vault).expect("speichern");
     let id = vault.id;
     println!("Projekt angelegt: {} ({})", vault.name, id);
@@ -28,10 +28,8 @@ fn main() {
     assert_eq!(projects.len(), 1);
     let loaded = store2.load_project(id).expect("laden");
     assert_eq!(loaded.persons.len(), 2);
-    assert_eq!(loaded.pseudonyms.len(), 2);
-    for a in &loaded.pseudonyms {
-        let p = loaded.person(a.person_id).unwrap();
-        println!("  {} {} -> {} {}", p.first_name, p.last_name, a.first_name, a.last_name);
+    for p in &loaded.persons {
+        println!("  {} {} -> {}", p.first_name, p.last_name, loaded.code_for(p.id).expect("Code"));
     }
 
     assert!(VaultStore::unlock_with_password(&dir, "falsches-passwort").is_err());

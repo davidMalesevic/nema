@@ -11,7 +11,7 @@ fn c7_broken_file_does_not_abort_run() {
     let store = VaultStore::init(&d.join("vault"), false, Some("passwort-123")).unwrap();
     let mut vault = store.create_project("Test").unwrap();
     vault.persons.push(Person::new("Nina", "Muster"));
-    vault.ensure_pseudonyms();
+    vault.sync_codes().unwrap();
     store.save_project(&vault).unwrap();
 
     let work = d.join("work");

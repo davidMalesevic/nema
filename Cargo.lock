@@ -2770,7 +2770,6 @@ dependencies = [
  "lopdf",
  "pdfium-render",
  "rand 0.8.8",
- "rand_chacha",
  "regex",
  "serde",
  "serde_json",

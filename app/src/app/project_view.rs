@@ -184,7 +184,14 @@ impl App {
             self.view = View::Classes;
         }
         // Nur speichern, wenn sich etwas geändert hat (nicht in jedem Frame).
-        if vault.ensure_pseudonyms() || dirty {
+        let codes_changed = match vault.sync_codes() {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.set_status(Status::Error, e.to_string());
+                false
+            }
+        };
+        if codes_changed || dirty {
             match store.save_project(&vault) {
                 Ok(()) => self.vault = Some(vault),
                 Err(e) => self.set_status(Status::Error, format!("Speichern fehlgeschlagen: {e}")),
@@ -192,7 +199,7 @@ impl App {
         }
     }
 
-    /// Personen des Projekts mit Pseudonymen, Einzelperson hinzufügen, Einzelpersonen als Klasse speichern.
+    /// Personen des Projekts mit Codes, Einzelperson hinzufügen, Einzelpersonen als Klasse speichern.
     /// Rückgabe: Projekt geändert.
     fn ui_person_table(&mut self, ui: &mut Ui, p: &Palette, mode: Mode, vault: &mut ProjectVault, store: &VaultStore) -> bool {
         let mut dirty = false;
@@ -202,7 +209,7 @@ impl App {
                 Col::flex("Vorname", 1.0),
                 Col::flex("E-Mail", 1.7),
                 Col::flex("Klasse", 1.0),
-                Col::flex("Pseudonym", 1.5),
+                Col::flex("Code", 1.0),
                 Col::fixed("Aktion", 88.0).right(),
             ];
             let mut to_delete = None;
@@ -219,13 +226,7 @@ impl App {
                             ui.add(egui::Label::new(RichText::new("einzeln").font(widgets::body(14.0)).color(p.muted)).truncate());
                         }
                     },
-                    4 => {
-                        let pseudo = vault
-                            .assignment_for(person.id)
-                            .map(|a| format!("{}, {}", a.last_name, a.first_name))
-                            .unwrap_or_default();
-                        widgets::cell_mono_line(ui, p, pseudo);
-                    }
+                    4 => widgets::cell_mono_line(ui, p, vault.code_for(person.id).unwrap_or("—").to_string()),
                     _ => {
                         // Lernende einer Klasse werden über die Klasse verwaltet
                         if class.is_none() && widgets::link_button(ui, p, "löschen").clicked() {
@@ -235,8 +236,8 @@ impl App {
                 }
             });
             if let Some(id) = to_delete {
+                // Codes und frühere Pseudonyme bleiben für den Rückweg gespeichert
                 vault.persons.retain(|x| x.id != id);
-                vault.pseudonyms.retain(|a| a.person_id != id);
                 dirty = true;
                 self.set_status(Status::Neutral, "Person entfernt.");
             }

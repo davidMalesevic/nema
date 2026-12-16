@@ -133,7 +133,7 @@ impl App {
                     widgets::h3(ui, p, &class.name);
                     start_rename = Button::secondary("Umbenennen").small().show(ui, p).clicked();
                     let replaced = if roster::class_name_is_replaced(&class.name) {
-                        format!("{} Lernende · in Unterlagen: {}", class.persons.len(), roster::class_placeholder(class.id))
+                        format!("{} Lernende · in Unterlagen ersetzt (Code je Projekt)", class.persons.len())
                     } else {
                         format!("{} Lernende · Name zu kurz, bleibt in Unterlagen stehen", class.persons.len())
                     };
@@ -246,15 +246,14 @@ impl App {
             widgets::muted(
                 ui,
                 p,
-                "Z.B. Schulname, Ort oder Name der Lehrperson. Sie werden in allen Projekten durch einen Platzhalter ersetzt und beim De-Anonymisieren zurückgesetzt. Die Namen der Klassen eines Projekts werden automatisch ersetzt.",
+                "Z.B. Schulname, Ort oder Name der Lehrperson. Sie werden in allen Projekten durch einen Code ersetzt (in jedem Projekt ein anderer) und beim De-Anonymisieren zurückgesetzt. Die Namen der Klassen eines Projekts werden automatisch ersetzt.",
             );
             ui.add_space(4.0);
             if !self.roster.terms.is_empty() {
-                let cols = [Col::flex("Begriff", 2.0), Col::flex("Platzhalter", 1.0), Col::fixed("Aktion", 88.0).right()];
+                let cols = [Col::flex("Begriff", 3.0), Col::fixed("Aktion", 88.0).right()];
                 let terms = &self.roster.terms;
                 widgets::table(ui, p, &cols, terms.len(), |ui, r, c| match c {
                     0 => widgets::cell(ui, p, &terms[r].text),
-                    1 => widgets::cell_mono_line(ui, p, roster::term_placeholder(terms[r].id)),
                     _ => {
                         if widgets::link_button(ui, p, "löschen").clicked() {
                             remove = Some(terms[r].id);

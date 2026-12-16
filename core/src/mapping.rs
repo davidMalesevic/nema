@@ -1,10 +1,11 @@
-//! Aufbau der Ersetzungsliste: Echtname-Varianten → Pseudonym (und zurück).
+//! Aufbau der Ersetzungsliste: Originaltext → Code (und zurück).
 //!
-//! Pro Person werden alle Schreibweisen (Vollname, "Nachname, Vorname",
-//! Vorname, Nachname, E-Mail, lokaler E-Mail-Teil, Matrikelnummer) auf ein
-//! Pseudonym abgebildet. Das Pseudonym ist pro Projekt konsistent.
+//! Die Codes stehen in der Platzhalter-Tabelle des Projekts
+//! (`ProjectVault::placeholders`), vergeben von `ProjectVault::sync_codes`.
+//! Hier wird daraus nur die Liste für den Matcher gebaut.
 
-use crate::project::ProjectVault;
+use crate::project::{PlaceholderKind, ProjectVault};
+use crate::spelling::fold;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -15,15 +16,14 @@ fn clean_name(s: &str) -> String {
         .collect()
 }
 
-pub fn pseudo_email_local(first: &str, last: &str) -> String {
+/// E-Mail-Teil eines erfundenen Namens (Version 1, nur Rückweg).
+fn legacy_email_local(first: &str, last: &str) -> String {
     format!("{}.{}", clean_name(first), clean_name(last))
 }
 
-pub fn pseudo_email(first: &str, last: &str) -> String {
-    format!("{}@anonym.invalid", pseudo_email_local(first, last))
-}
-
-pub fn pseudo_matriculation(person_id: Uuid) -> String {
+/// `PN-`-Wert aus Version 1, aus der Personen-ID abgeleitet (C6). Nur noch für
+/// den Rückweg älterer Exporte.
+pub fn legacy_matriculation(person_id: Uuid) -> String {
     let b = person_id.as_bytes();
     let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
     format!("PN-{n:08X}")
@@ -33,14 +33,13 @@ fn sort_longest_first(list: &mut [(String, String)]) {
     list.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
 }
 
-/// Vorwärts-Mapping (Anonymisierung): Personen plus Begriffe
-/// (Klassennamen, Schulname …) → Pseudonym bzw. Platzhalter.
+/// Vorwärts-Mapping (Anonymisierung): Personen, Klassen und Begriffe → Code.
 pub fn anonymize_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
     let mut out = person_forward(vault);
-    for t in vault.terms.iter().filter(|t| t.active) {
+    for t in vault.placeholders.iter().filter(|p| p.active && matches!(p.kind, PlaceholderKind::Class | PlaceholderKind::Term)) {
         // Personen-Bezeichner haben Vorrang, falls ein Begriff gleich lautet
-        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.text)) {
-            out.push((t.text.clone(), t.replacement.clone()));
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.original)) {
+            out.push((t.original.clone(), t.code.clone()));
         }
     }
     sort_longest_first(&mut out);
@@ -86,97 +85,97 @@ pub fn output_stem(stem: &str, mapping: &[(String, String)]) -> String {
     }
 }
 
-/// Personen: (echter Bezeichner, Pseudonym).
-/// Kollidierende Bezeichner (z.B. gleicher Vorname bei zwei Personen) werden
-/// übersprungen — sie landen später in der Fuzzy-/Review-Liste (M4).
+/// Personen: (Originaltext, Code).
+/// Texte, die auf mehrere Personen passen, werden übersprungen.
+/// Namensteile (`-VN1` …) kommen erst mit dem neuen Hinweg dazu.
 fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
-    // key: lowercased für Kollisionserkennung; value: (Original, Ersetzung)
-    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    use PlaceholderKind::*;
+    // gefalteter Text → (Rang der Art, Original, Code, Person)
+    let mut map: HashMap<String, (u8, String, String, Uuid)> = HashMap::new();
     let mut ambiguous: Vec<String> = Vec::new();
-
-    for p in &vault.persons {
-        let Some(a) = vault.assignment_for(p.id) else { continue };
-        let p_email = pseudo_email(&a.first_name, &a.last_name);
-        let p_local = pseudo_email_local(&a.first_name, &a.last_name);
-        let p_matr = pseudo_matriculation(p.id);
-
-        for id in p.identifiers() {
-            let repl = if id.contains('@') {
-                p_email.clone()
-            } else if p.matriculation.as_deref() == Some(id.as_str()) {
-                p_matr.clone()
-            } else if id == p.first_name {
-                a.first_name.clone()
-            } else if id == p.last_name {
-                a.last_name.clone()
-            } else if id == p.full_name() {
-                a.full()
-            } else if id == p.last_first() {
-                a.last_first()
-            } else if p.emails.iter().any(|e| {
-                e.split('@').next().map(|l| l == id).unwrap_or(false)
-            }) {
-                p_local.clone()
-            } else {
-                a.full()
-            };
-            let key = id.to_lowercase();
-            match map.get(&key) {
-                Some((_, existing)) if *existing != repl => ambiguous.push(key),
-                Some(_) => {}
-                None => {
-                    map.insert(key, (id, repl));
-                }
+    for p in vault.placeholders.iter().filter(|p| p.active) {
+        let Some(id) = p.person_id else { continue };
+        let rank = match p.kind {
+            Full => 0,
+            LastFirst => 1,
+            Last => 2,
+            First => 3,
+            Email(_) => 4,
+            EmailLocal(_) => 5,
+            Matriculation => 6,
+            _ => continue,
+        };
+        let key = fold(&p.original);
+        match map.get(&key) {
+            Some((_, _, _, other)) if *other != id => ambiguous.push(key),
+            Some((r, ..)) if *r <= rank => {}
+            _ => {
+                map.insert(key, (rank, p.original.clone(), p.code.clone(), id));
             }
         }
     }
-
     let mut out: Vec<(String, String)> = map
-        .into_values()
-        .filter(|(orig, _)| !ambiguous.contains(&orig.to_lowercase()))
+        .into_iter()
+        .filter(|(k, _)| !ambiguous.contains(k))
+        .map(|(_, (_, orig, code, _))| (orig, code))
         .collect();
-    out.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    sort_longest_first(&mut out);
     out
 }
 
-/// Rückwärts-Mapping (De-Anonymisierung): Pseudonyme und Platzhalter zurück.
-/// Auch inaktive Begriffe (z.B. von einer inzwischen entfernten Klasse) werden
-/// zurückgesetzt, damit ältere Unterlagen vollständig lesbar werden.
+/// Rückwärts-Mapping (De-Anonymisierung): alle je vergebenen Codes, auch
+/// inaktive, plus die erfundenen Namen aus Version 1.
 pub fn deanonymize_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
     let mut out = person_reverse(vault);
-    for t in &vault.terms {
-        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.replacement)) {
-            out.push((t.replacement.clone(), t.text.clone()));
+    for t in vault.placeholders.iter().filter(|p| p.person_id.is_none() && p.kind != PlaceholderKind::Ambiguous) {
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.code)) {
+            out.push((t.code.clone(), t.original.clone()));
         }
     }
     sort_longest_first(&mut out);
     out
 }
 
-/// Personen rückwärts: (Pseudonym, Echtname).
-/// Pseudonyme, die mehreren Personen zugeordnet wären, werden ausgelassen.
+/// Personen rückwärts: Code → Originaltext; dazu die erfundenen Namen aus
+/// Version 1 → heutiger Name. Mehrdeutige erfundene Namen werden ausgelassen.
 fn person_reverse(vault: &ProjectVault) -> Vec<(String, String)> {
-    let forward = person_forward(vault);
-    // Kollisionserkennung über kleingeschriebene Pseudonyme, aber Originalschreibweise
-    // des Klarnamens als Zielwert behalten
-    let mut seen: HashMap<String, String> = HashMap::new(); // pseudo(lower) -> real(lower)
-    let mut ambiguous: Vec<String> = Vec::new();
-    for (real, pseudo) in &forward {
-        let key = pseudo.to_lowercase();
-        match seen.get(&key) {
-            Some(existing) if *existing != real.to_lowercase() => ambiguous.push(key),
-            Some(_) => {}
-            None => {
-                seen.insert(key, real.to_lowercase());
+    let mut out: Vec<(String, String)> = vault
+        .placeholders
+        .iter()
+        .filter(|p| p.person_id.is_some())
+        .map(|p| (p.code.clone(), p.original.clone()))
+        .collect();
+    // Version 1: erfundener Name → echter Name
+    let mut legacy: HashMap<String, Option<String>> = HashMap::new();
+    for a in &vault.pseudonyms {
+        let Some(person) = vault.person(a.person_id) else { continue };
+        let mut pairs = vec![(a.full(), person.full_name()), (a.last_first(), person.last_first()), (a.last_name.clone(), person.last_name.clone())];
+        if !person.first_name.is_empty() {
+            pairs.push((a.first_name.clone(), person.first_name.clone()));
+        }
+        if let Some(email) = person.emails.first() {
+            let local = legacy_email_local(&a.first_name, &a.last_name);
+            pairs.push((format!("{local}@anonym.invalid"), email.clone()));
+            if let Some(l) = email.split('@').next() {
+                pairs.push((local, l.to_string()));
+            }
+        }
+        for (pseudo, real) in pairs {
+            let e = legacy.entry(pseudo.to_lowercase()).or_insert_with(|| Some(real.clone()));
+            if e.as_deref().is_some_and(|r| !r.eq_ignore_ascii_case(&real)) {
+                *e = None;
             }
         }
     }
-    let mut out: Vec<(String, String)> = forward
-        .into_iter()
-        .filter(|(_, pseudo)| !ambiguous.contains(&pseudo.to_lowercase()))
-        .map(|(real, pseudo)| (pseudo, real))
-        .collect();
-    out.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    let originals: HashMap<String, String> = vault.pseudonyms.iter().flat_map(|a| [(a.full().to_lowercase(), a.full()), (a.last_first().to_lowercase(), a.last_first()), (a.first_name.to_lowercase(), a.first_name.clone()), (a.last_name.to_lowercase(), a.last_name.clone())]).collect();
+    for (key, real) in legacy {
+        let Some(real) = real else { continue };
+        let pseudo = originals.get(&key).cloned().unwrap_or(key);
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&pseudo)) {
+            out.push((pseudo, real));
+        }
+    }
+    sort_longest_first(&mut out);
     out
 }
 
@@ -184,6 +183,7 @@ fn person_reverse(vault: &ProjectVault) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::person::Person;
+    use crate::project::PseudonymAssignment;
 
     fn vault_with_person() -> ProjectVault {
         let mut v = ProjectVault::new("Test");
@@ -191,7 +191,7 @@ mod tests {
         p.emails.push("anna.mueller@schule.ch".into());
         p.matriculation = Some("M-2024-017".into());
         v.persons.push(p);
-        v.ensure_pseudonyms();
+        v.sync_codes().unwrap();
         v
     }
 
@@ -199,20 +199,17 @@ mod tests {
     fn forward_mapping_covers_all_variants() {
         let v = vault_with_person();
         let m = anonymize_mapping(&v);
-        let a = v.assignment_for(v.persons[0].id).unwrap();
+        let code = v.code_for(v.persons[0].id).unwrap().to_string();
+        let lower = code.to_lowercase();
         let get = |needle: &str| m.iter().find(|(k, _)| k == needle).map(|(_, v)| v.clone());
-        let full = a.full();
-        let last_first = a.last_first();
-        let email = pseudo_email(&a.first_name, &a.last_name);
-        let local = pseudo_email_local(&a.first_name, &a.last_name);
-        let matr = pseudo_matriculation(v.persons[0].id);
-        assert_eq!(get("Anna Müller").as_deref(), Some(full.as_str()));
-        assert_eq!(get("Müller, Anna").as_deref(), Some(last_first.as_str()));
-        assert_eq!(get("Anna").as_deref(), Some(a.first_name.as_str()));
-        assert_eq!(get("Müller").as_deref(), Some(a.last_name.as_str()));
-        assert_eq!(get("anna.mueller@schule.ch").as_deref(), Some(email.as_str()));
-        assert_eq!(get("anna.mueller").as_deref(), Some(local.as_str()));
-        assert_eq!(get("M-2024-017").as_deref(), Some(matr.as_str()));
+        assert_eq!(get("Anna Müller"), Some(code.clone()));
+        assert_eq!(get("Müller, Anna"), Some(format!("{code}-NNVN")));
+        assert_eq!(get("Anna"), Some(format!("{code}-VN")));
+        assert_eq!(get("Müller"), Some(format!("{code}-NN")));
+        assert_eq!(get("anna.mueller@schule.ch"), Some(format!("{lower}-em@anonym.invalid")));
+        assert_eq!(get("anna.mueller"), Some(format!("{code}-EM")));
+        let pn = get("M-2024-017").unwrap();
+        assert!(pn.starts_with("PN-") && pn.len() == 6, "{pn}");
     }
 
     #[test]
@@ -220,9 +217,8 @@ mod tests {
         let v = vault_with_person();
         let fwd = anonymize_mapping(&v);
         let rev = deanonymize_mapping(&v);
-        assert_eq!(fwd.len(), rev.len());
-        for (real, pseudo) in &fwd {
-            assert!(rev.iter().any(|(p, r)| p == pseudo && r == real));
+        for (real, code) in &fwd {
+            assert!(rev.iter().any(|(c, r)| c == code && r == real), "{code}");
         }
     }
 
@@ -231,9 +227,9 @@ mod tests {
         let mut v = ProjectVault::new("Test");
         v.persons.push(Person::new("Anna", "Müller"));
         v.persons.push(Person::new("Anna", "Schulz"));
-        v.ensure_pseudonyms();
+        v.sync_codes().unwrap();
         let m = anonymize_mapping(&v);
-        // "anna" allein darf nicht eindeutig gemappt werden
+        // "anna" allein darf nicht einer Person zugeordnet werden
         assert!(!m.iter().any(|(k, _)| k == "Anna"));
         // volle Namen schon
         assert!(m.iter().any(|(k, _)| k == "Anna Müller"));
@@ -257,7 +253,7 @@ mod tests {
         let anon = apply_to_text(text, &fwd);
         assert!(!anon.contains("Bern") && !anon.to_lowercase().contains("inf 24a") && !anon.contains("Müller"), "{anon}");
         assert!(anon.contains("Aufgabe 3b"), "kurze Klassennamen bleiben stehen: {anon}");
-        assert!(anon.contains("KL-") && anon.contains("BG-"));
+        assert!(anon.contains("KL-") && anon.contains("BG-") && anon.contains("LE-"), "{anon}");
 
         let back = apply_to_text(&anon, &deanonymize_mapping(&v));
         assert_eq!(back, "Berufsschule Bern, Klasse INF 24a, Aufgabe 3b: Anna Müller");
@@ -274,10 +270,21 @@ mod tests {
     #[test]
     fn file_names_are_anonymised() {
         let v = vault_with_person();
-        let a = v.assignment_for(v.persons[0].id).unwrap();
+        let code = v.code_for(v.persons[0].id).unwrap();
         let stem = output_stem("Müller_Anna_Pruefung", &anonymize_mapping(&v));
-        assert_eq!(stem, format!("{}_{}_Pruefung", a.last_name, a.first_name));
+        assert_eq!(stem, format!("{code}-NN_{code}-VN_Pruefung"));
         let back = output_stem(&stem, &deanonymize_mapping(&v));
         assert_eq!(back, "Müller_Anna_Pruefung");
+    }
+
+    /// Projekte aus Version 1: die erfundenen Namen gehen weiterhin zurück.
+    #[test]
+    fn legacy_pseudonyms_still_deanonymize() {
+        let mut v = vault_with_person();
+        let id = v.persons[0].id;
+        v.pseudonyms.push(PseudonymAssignment { person_id: id, first_name: "Vera".into(), last_name: "Lindner".into() });
+        let rev = deanonymize_mapping(&v);
+        assert_eq!(apply_to_text("Vera Lindner (vera.lindner@anonym.invalid)", &rev), "Anna Müller (anna.mueller@schule.ch)");
+        assert!(!anonymize_mapping(&v).iter().any(|(_, c)| c.contains("Vera")), "neue Exporte nur mit Codes");
     }
 }

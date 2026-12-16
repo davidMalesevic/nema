@@ -42,21 +42,6 @@ pub const MIN_CLASS_NAME_LEN: usize = 4;
 /// Kürzeste Länge eines zusätzlichen Begriffs.
 pub const MIN_TERM_LEN: usize = 3;
 
-fn short_code(id: Uuid) -> String {
-    let b = id.as_bytes();
-    format!("{:02X}{:02X}{:02X}", b[0], b[1], b[2])
-}
-
-/// Platzhalter für einen Klassennamen in anonymisierten Unterlagen.
-pub fn class_placeholder(class_id: Uuid) -> String {
-    format!("KL-{}", short_code(class_id))
-}
-
-/// Platzhalter für einen zusätzlichen Begriff.
-pub fn term_placeholder(term_id: Uuid) -> String {
-    format!("BG-{}", short_code(term_id))
-}
-
 /// Wird dieser Klassenname in Unterlagen ersetzt?
 pub fn class_name_is_replaced(name: &str) -> bool {
     name.trim().chars().count() >= MIN_CLASS_NAME_LEN

@@ -150,6 +150,19 @@ allen Dateien des Projekts, in einem anderen Projekt heisst die Person anders.
 - Das **Protokoll** enthält nur Pseudonyme, Dateinamen und Zähler, keine Klarnamen.
 - Keine Netzwerkzugriffe, keine Telemetrie.
 
+### Umstellung auf Codes (ab Version 0.2)
+
+- Beim ersten Öffnen eines älteren Projekts legt Nema eine **verschlüsselte
+  Sicherung** der Projektdatei an (`projects/<id>.v1-sicherung.nema`) und
+  stellt das Projekt dann auf Codes um. Die erfundenen Namen und alten
+  Platzhalter bleiben gespeichert, ältere Exporte lassen sich weiter zurückholen.
+- **Danach das Projekt nicht mehr mit Nema 0.1.6 oder älter öffnen.** Diese
+  Versionen prüfen das Dateiformat nicht und würden die Codes beim nächsten
+  Speichern verlieren. Neuere Versionen lehnen Dateien eines neueren Formats ab,
+  statt sie zu überschreiben.
+- Tresordateien werden atomar geschrieben (temporäre Datei, dann umbenennen):
+  Ein Absturz beim Speichern zerstört die Zuordnung nicht.
+
 ## Entwicklung
 
 Rust-Workspace mit zwei Crates:
