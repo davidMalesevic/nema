@@ -36,6 +36,20 @@ pub fn legacy_matriculation(person_id: Uuid) -> String {
 /// Nachname in getrennten Spalten.
 pub const PAIR_MARK: char = '\u{1}';
 
+/// Erstes Zeichen eines Steuereintrags, der die Suchart festlegt (siehe
+/// `MODE_CODES`, `MODE_EXACT`). Der Wert ist leer.
+pub const MODE_MARK: char = '\u{2}';
+/// Rückweg: Codes über ein eigenes Muster suchen und nachschlagen (`codes`).
+pub const MODE_CODES: &str = "\u{2}codes";
+/// Rückweg alter Exporte: erfundene Namen nur in genau dieser Schreibweise
+/// ersetzen («max. 2 Punkte» bleibt, B1).
+pub const MODE_EXACT: &str = "\u{2}exakt";
+
+/// Steuereintrag statt Suchtext?
+pub fn is_control(key: &str) -> bool {
+    key.starts_with(PAIR_MARK) || key.starts_with(MODE_MARK)
+}
+
 /// Ein Namenspaar aus dem Mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
@@ -242,20 +256,36 @@ fn person_forward(vault: &ProjectVault) -> Vec<(String, String)> {
 }
 
 /// Rückwärts-Mapping (De-Anonymisierung): alle je vergebenen Codes, auch
-/// inaktive, plus die erfundenen Namen aus Version 1.
+/// inaktive, als Code → Originaltext. Der Steuereintrag `MODE_CODES` lässt
+/// den Matcher Codes über ihr eigenes Muster suchen (siehe `codes`).
 pub fn deanonymize_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
-    let mut out = person_reverse(vault);
-    for t in vault.placeholders.iter().filter(|p| p.person_id.is_none() && p.kind != PlaceholderKind::Ambiguous) {
-        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&t.code)) {
-            out.push((t.code.clone(), t.original.clone()));
+    let mut out = vec![(MODE_CODES.to_string(), String::new())];
+    out.extend(vault.placeholders.iter().filter(|p| crate::codes::looks_like_code(&p.code)).map(|p| (p.code.clone(), p.original.clone())));
+    out
+}
+
+/// Rückweg eines alten Exports (Version 1, ohne Codes): erfundene Namen,
+/// frühere Begriffs-Platzhalter und `PN-`-Werte → Originaltext, nur in genau
+/// dieser Schreibweise (`MODE_EXACT`). Leer, wenn das Projekt nie erfundene
+/// Namen oder alte Platzhalter hatte.
+pub fn legacy_mapping(vault: &ProjectVault) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = person_reverse(vault).into_iter().filter(|(k, _)| !crate::codes::looks_like_code(k)).collect();
+    for p in vault.placeholders.iter().filter(|p| !crate::codes::looks_like_code(&p.code)) {
+        if !out.iter().any(|(k, _)| *k == p.code) {
+            out.push((p.code.clone(), p.original.clone()));
         }
     }
+    if out.is_empty() {
+        return out;
+    }
     sort_longest_first(&mut out);
+    out.insert(0, (MODE_EXACT.to_string(), String::new()));
     out
 }
 
 /// Personen rückwärts: Code → Originaltext; dazu die erfundenen Namen aus
 /// Version 1 → heutiger Name. Mehrdeutige erfundene Namen werden ausgelassen.
+/// (Nur für die Tippfehler-Suche und, ohne Codes, für alte Exporte.)
 fn person_reverse(vault: &ProjectVault) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vault
         .placeholders
@@ -335,7 +365,7 @@ mod tests {
         let v = vault_with_person();
         let fwd = anonymize_mapping(&v);
         let rev = deanonymize_mapping(&v);
-        for (real, code) in fwd.iter().filter(|(k, _)| !k.starts_with(PAIR_MARK)) {
+        for (real, code) in fwd.iter().filter(|(k, _)| !is_control(k)) {
             assert!(rev.iter().any(|(c, r)| c == code && r == real), "{code}");
         }
     }
@@ -406,8 +436,11 @@ mod tests {
         let mut v = vault_with_person();
         let id = v.persons[0].id;
         v.pseudonyms.push(PseudonymAssignment { person_id: id, first_name: "Vera".into(), last_name: "Lindner".into() });
-        let rev = deanonymize_mapping(&v);
+        let rev = legacy_mapping(&v);
         assert_eq!(apply_to_text("Vera Lindner (vera.lindner@anonym.invalid)", &rev), "Anna Müller (anna.mueller@schule.ch)");
+        // genaue Schreibweise: «vera» klein bleibt (B1)
+        assert_eq!(apply_to_text("Vera, vera", &rev), "Anna, vera");
+        assert!(!deanonymize_mapping(&v).iter().any(|(k, _)| k.contains("Vera")), "Codes und alte Namen getrennt");
         assert!(!anonymize_mapping(&v).iter().any(|(_, c)| c.contains("Vera")), "neue Exporte nur mit Codes");
     }
 }

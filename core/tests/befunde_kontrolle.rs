@@ -178,3 +178,14 @@ fn kontrolle_levels_names_and_encodings() {
     let found = check_folder(&clean, &needles()).unwrap();
     assert!(found.is_empty(), "{found:#?}");
 }
+
+/// Name mit Apostroph in einer Excel-Formel: dort verdoppelt (`D''Amico`).
+/// Die Kontrolle findet ihn trotzdem.
+#[test]
+fn apostrophe_doubled_in_formula_is_found() {
+    let d = TmpDir::new("apostroph");
+    let f = d.join("a.xlsx");
+    make_zip(&f, &[("xl/worksheets/sheet1.xml", br#"<worksheet><sheetData><row r="1"><c r="A1"><f>'LE_TGX_VN D''Amico'!B1</f></c></row></sheetData></worksheet>"#)]);
+    let found = nema_core::audit::check_file(&f, &nema_core::audit::Needles::new(["D'Amico".to_string()])).unwrap();
+    assert!(found.iter().any(|x| x.what == "D'Amico"), "{found:?}");
+}

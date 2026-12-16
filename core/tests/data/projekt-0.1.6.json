@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "id": "84310b5a-6f99-43f2-b6ed-267d5f096d4a",
+  "name": "Modul 319 (Test)",
+  "created_at": "2026-12-16T16:45:32.281976Z",
+  "seed": "2838d501a44b5a66da325cfa9cdbb351693d257523f03da5f2b82f2d4462f365",
+  "persons": [
+    {
+      "id": "2c070844-b39a-4400-9bad-4f8a6789942c",
+      "first_name": "Nina",
+      "last_name": "Muster",
+      "emails": [
+        "nina.muster@schule.example"
+      ],
+      "matriculation": "M-2024-017",
+      "note": ""
+    },
+    {
+      "id": "071bcc23-a695-4d96-b3c9-b2483eb12b77",
+      "first_name": "Max",
+      "last_name": "Lang",
+      "emails": [],
+      "matriculation": null,
+      "note": ""
+    },
+    {
+      "id": "0099c68b-b3ab-4f98-8b36-0625dbec8293",
+      "first_name": "Zoé",
+      "last_name": "D'Amico",
+      "emails": [],
+      "matriculation": null,
+      "note": ""
+    }
+  ],
+  "pseudonyms": [
+    {
+      "person_id": "2c070844-b39a-4400-9bad-4f8a6789942c",
+      "first_name": "Felix",
+      "last_name": "Hahn"
+    },
+    {
+      "person_id": "071bcc23-a695-4d96-b3c9-b2483eb12b77",
+      "first_name": "Oscar",
+      "last_name": "März"
+    },
+    {
+      "person_id": "0099c68b-b3ab-4f98-8b36-0625dbec8293",
+      "first_name": "Carla",
+      "last_name": "Pohl"
+    }
+  ],
+  "class_ids": [],
+  "terms": [
+    {
+      "text": "INF 24a",
+      "replacement": "KL-B399E2",
+      "active": true
+    }
+  ],
+  "folder": null
+}

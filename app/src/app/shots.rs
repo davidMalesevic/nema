@@ -63,12 +63,13 @@ fn demo_store(dir: &std::path::Path) -> VaultStore {
                 audit_findings: 0,
             })
             .collect(),
+        notes: Vec::new(),
     };
     for r in [
-        run("2026-10-28T14:20:00Z", "Test Geschichte", "Klassenarbeit 2026", RunDirection::Anonymize, 2, 4, &["Roth", "Birke"]),
-        run("2026-11-05T09:31:00Z", "Probe Mathe 3b", "Probe Mathe 3b", RunDirection::Anonymize, 3, 7, &["Eiche", "Farn"]),
-        run("2026-11-12T16:05:00Z", "Klassenarbeit 1", "Klassenarbeit 2026", RunDirection::Deanonymize, 5, 12, &["Roth", "Linde", "Birke"]),
-        run("2026-11-13T12:48:00Z", "Klassenarbeit 1", "Klassenarbeit 2026", RunDirection::Anonymize, 5, 12, &["Roth", "Linde", "Birke"]),
+        run("2026-10-28T14:20:00Z", "Test Geschichte", "Klassenarbeit 2026", RunDirection::Anonymize, 2, 4, &["LE-K7M", "LE-3BD"]),
+        run("2026-11-05T09:31:00Z", "Probe Mathe 3b", "Probe Mathe 3b", RunDirection::Anonymize, 3, 7, &["LE-QW4", "LE-9HT"]),
+        run("2026-11-12T16:05:00Z", "Klassenarbeit 1", "Klassenarbeit 2026", RunDirection::Deanonymize, 5, 12, &["LE-K7M", "LE-RC6", "LE-3BD"]),
+        run("2026-11-13T12:48:00Z", "Klassenarbeit 1", "Klassenarbeit 2026", RunDirection::Anonymize, 5, 12, &["LE-K7M", "LE-RC6", "LE-3BD"]),
     ] {
         store.log_run(&r).expect("Lauf protokollieren");
     }

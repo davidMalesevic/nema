@@ -71,10 +71,15 @@ fn export_aborts_when_codes_cannot_be_saved() {
     let f = work.join("a.txt");
     std::fs::write(&f, "Abgabe von Nina Muster").unwrap();
     let projects = vault_dir.join("projects");
+    let file = projects.join(format!("{}.nema", vault.id));
+    let saved = std::fs::read(&file).unwrap();
     std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o500)).unwrap();
     let out_root = d.join("out");
     let res = runs::export_anonymized(&store, vault.id, "Lauf", &[f], &out_root);
     std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(res, Err(runs::RunError::Store(_))), "Export trotz Speicherfehler: {:?}", res.as_ref().err());
     assert!(!out_root.exists() || std::fs::read_dir(&out_root).unwrap().next().is_none(), "nichts geschrieben");
+    // alte Tresordatei unverändert und lesbar
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    assert_eq!(store.load_project(vault.id).unwrap().persons.len(), 1);
 }

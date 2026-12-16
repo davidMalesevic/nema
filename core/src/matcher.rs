@@ -41,6 +41,8 @@ pub struct Matcher {
     /// Suchtexte (klein), die zugleich häufige Wörter sind: im Dokumenttext
     /// nur gross geschrieben ersetzen (siehe `words`)
     cautious: std::collections::HashSet<String>,
+    /// Rückweg: Codes statt Namen suchen (siehe `codes`)
+    codes: Option<crate::codes::CodeTable>,
 }
 
 /// Erst bei Bedarf kompiliert: die Akzent-Klassen machen das Kompilieren teuer,
@@ -74,10 +76,20 @@ impl Matcher {
     /// `whole_words = false` ersetzt auch mitten im Wort (für Dateinamen wie
     /// «MüllerAnna.docx»: dort ist ein stehen gebliebener Name schlimmer).
     pub fn new(mapping: &[(String, String)], whole_words: bool) -> Result<Self, regex::Error> {
-        // Steuereinträge (Namenspaare, siehe `mapping::pairs`) sind keine Suchtexte
-        let mut sorted: Vec<&(String, String)> = mapping.iter().filter(|(k, _)| !k.is_empty() && !k.starts_with(crate::mapping::PAIR_MARK)).collect();
+        use crate::mapping::{is_control, MODE_CODES, MODE_EXACT};
+        // Steuereinträge (Namenspaare, Suchart) sind keine Suchtexte
+        let mut sorted: Vec<&(String, String)> = mapping.iter().filter(|(k, _)| !k.is_empty() && !is_control(k)).collect();
         sorted.sort_by_key(|(k, _)| Reverse(k.len()));
-        let patterns: Vec<String> = sorted.iter().map(|(k, _)| key_pattern(k)).collect();
+        let codes = mapping.iter().any(|(k, _)| k == MODE_CODES).then(|| {
+            let entries: Vec<(String, String)> = sorted.iter().map(|e| (*e).clone()).collect();
+            crate::codes::CodeTable::new(&entries)
+        });
+        if codes.is_some() {
+            sorted.clear();
+        }
+        // alte Exporte: genau diese Schreibweise, ohne Varianten
+        let exact = mapping.iter().any(|(k, _)| k == MODE_EXACT);
+        let patterns: Vec<String> = sorted.iter().map(|(k, _)| if exact { format!("(?-i:{})", regex::escape(k)) } else { key_pattern(k) }).collect();
         // Jeder Buchstabe ist eine Zeichenklasse mit allen Akzentformen: bei
         // langen Namenslisten wird das Muster grösser als das Standardlimit.
         let re = RegexBuilder::new(&format!("(?i)(?:{})", patterns.join("|")))
@@ -98,7 +110,7 @@ impl Matcher {
         let lookup = sorted.iter().map(|(k, v)| (k.to_lowercase(), (k.clone(), v.clone()))).collect();
         let longest = sorted.first().map_or(0, |(k, _)| k.len());
         let cautious = sorted.iter().filter(|(k, _)| crate::words::is_common_word(k)).map(|(k, _)| k.to_lowercase()).collect();
-        Ok(Self { re, lookup, anchored, longest, whole_words, cautious })
+        Ok(Self { re, lookup, anchored, longest, whole_words, cautious, codes })
     }
 
     /// Wie `new`, aber pro Mapping nur einmal gebaut: ein Lauf verarbeitet
@@ -168,6 +180,17 @@ impl Matcher {
 
     /// Alle Treffer von links nach rechts, ohne Überlappung.
     pub fn find_all(&self, text: &str) -> Vec<Found> {
+        if let Some(table) = &self.codes {
+            return table
+                .find_all(text)
+                .into_iter()
+                .map(|h| {
+                    // In der Form für Bezeichner (Quellcode) auch der Name als Bezeichner
+                    let repl = if h.identifier { h.repl.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect() } else { h.repl };
+                    Found { start: h.start, end: h.end, key: h.code, repl }
+                })
+                .collect();
+        }
         let mut out = Vec::new();
         if self.lookup.is_empty() {
             return out;

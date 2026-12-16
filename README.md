@@ -204,3 +204,7 @@ Open-Source-Lizenz.
 
 Schrift: [Switzer](https://www.fontshare.com/fonts/switzer) von Indian Type Foundry
 (Fontshare), in die App eingebettet. PDF-Verarbeitung: PDFium (BSD-Lizenz).
+Für Namen, die beim Zurückholen in ein PDF eingesetzt werden, bettet Nema
+[Noto Sans](https://notofonts.github.io/) (Version 2.015) ein, unter der SIL Open
+Font License 1.1 (`core/assets/NotoSans-OFL.txt`). Die Schrift kommt nur in PDFs,
+die Nema zurückgibt, und macht sie um rund 430 KB grösser.

@@ -457,6 +457,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Gespeichertes Projekt aus 0.1.6 (Testdatei mit erfundenen Namen):
+    /// lässt sich laden, ein alter Export daraus kommt zurück.
+    #[test]
+    fn project_from_016_loads_and_old_export_returns() {
+        let dir = tmpdir();
+        let store = VaultStore::init(&dir, false, Some("passwort-123")).unwrap();
+        let vault = store.create_project("Platzhalter").unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(include_str!("../tests/data/projekt-0.1.6.json")).unwrap();
+        json["id"] = serde_json::to_value(vault.id).unwrap();
+        std::fs::write(dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id)), crypto::seal_json(&store.key, &json).unwrap()).unwrap();
+        let loaded = store.load_project(vault.id).unwrap();
+        assert_eq!(loaded.persons.len(), 3);
+        assert!(loaded.persons.iter().all(|p| loaded.code_for(p.id).is_some()));
+
+        let old = dir.join("alt_anonym.txt");
+        std::fs::write(&old, "Felix Hahn (felix.hahn@anonym.invalid), Oscar März und Carla Pohl, Klasse KL-B399E2.").unwrap();
+        let (rec, folder) = crate::runs::deanonymize_files(&store, vault.id, "zurück", std::slice::from_ref(&old), &dir.join("back")).unwrap();
+        let back = std::fs::read_to_string(folder.join(&rec.entries[0].output)).unwrap();
+        assert_eq!(back, "Nina Muster (nina.muster@schule.example), Max Lang und Zoé D'Amico, Klasse INF 24a.");
+        assert!(rec.entries[0].warnings.iter().any(|w| w.contains("alte Platzhalter")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Projekt aus Version 1: wird gesichert, umgestellt, behält seine
     /// erfundenen Namen und alten Platzhalter für den Rückweg.
     #[test]
@@ -484,7 +507,7 @@ mod tests {
         assert!(loaded.code_for(pid).is_some());
         assert_eq!(loaded.pseudonyms.len(), 1, "erfundene Namen bleiben für den Rückweg");
         assert!(loaded.terms.is_empty());
-        let rev = crate::mapping::deanonymize_mapping(&loaded);
+        let rev = crate::mapping::legacy_mapping(&loaded);
         let back = crate::mapping::apply_to_text(&format!("Vera Lindner, KL-B399E2, {}", crate::mapping::legacy_matriculation(pid)), &rev);
         assert_eq!(back, "Anna Müller, INF 24a, M-17");
         let fwd = crate::mapping::anonymize_mapping(&loaded);

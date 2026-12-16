@@ -123,6 +123,29 @@ fn c2_names_that_are_words() {
     assert!(!out.contains("Max Lang") && !out.contains("Lang hat"), "{out}");
 }
 
+/// Name mit Apostroph als Blattname in einer Formel: Excel verdoppelt dort
+/// den Apostroph (`'Zoé D''Amico'!B1`). Auch dort muss er verschwinden.
+#[test]
+fn apostrophe_name_in_formula() {
+    let v = project(vec![Person::new("Zoé", "D'Amico")]);
+    let d = TmpDir::new("apostroph");
+    let inp = d.join("in.xlsx");
+    make_zip(
+        &inp,
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="Zoé D'Amico" sheetId="1" r:id="rId1"/></sheets></workbook>"#.as_bytes()),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row r="1"><c r="A1"><f>'Zoé D''Amico'!B1</f><v>1</v></c></row></sheetData></worksheet>"#.as_bytes()),
+        ],
+    );
+    let out = d.join("out.xlsx");
+    process_file(&inp, &out, &anonymize_mapping(&v)).unwrap();
+    for part in ["xl/workbook.xml", "xl/worksheets/sheet1.xml"] {
+        let x = read_part_str(&out, part).unwrap();
+        assert!(!x.contains("Amico") && !x.contains("Zoé"), "{part}: {x}");
+    }
+}
+
 // ------------------------------------------------------------ ab hier neue Schnittstellen
 
 fn ninas() -> ProjectVault {

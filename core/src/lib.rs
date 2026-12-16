@@ -11,6 +11,7 @@
 
 pub mod archive;
 pub mod audit;
+pub mod codes;
 pub mod crypto;
 pub mod csv_import;
 pub mod docx;
@@ -32,6 +33,7 @@ pub mod store;
 pub(crate) mod tables;
 pub mod textfile;
 pub(crate) mod textview;
+pub(crate) mod xlnames;
 pub mod words;
 
 pub use person::Person;

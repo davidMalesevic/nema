@@ -86,6 +86,23 @@ fn load_pdfium() -> Result<Pdfium, PdfError> {
     Ok(Pdfium::new(Pdfium::bind_to_system_library()?))
 }
 
+/// Noto Sans (SIL Open Font License 1.1, siehe `assets/NotoSans-OFL.txt`):
+/// Schrift für eingesetzte Namen auf dem Rückweg. Deckt u.a. č ć đ š ž ğ ş ı ł ő ab.
+const NOTO_SANS: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+
+/// Schrift für die neue Textebene.
+#[derive(Clone, Copy)]
+struct Font {
+    token: PdfFontToken,
+    /// alle Zeichen darstellbar (sonst WinAnsi, siehe `winansi`)
+    unicode: bool,
+}
+
+/// Rückweg: Namen höchstens so weit waagrecht stauchen (B5) …
+const MIN_SCALE: f32 = 0.8;
+/// … und die Schrift höchstens so weit verkleinern.
+const MIN_SIZE: f32 = 0.7;
+
 /// Auflösung, mit der Seiten mit Treffern neu gerendert werden.
 const RENDER_DPI: f32 = 200.0;
 const JPEG_QUALITY: u8 = 88;
@@ -115,7 +132,10 @@ pub(crate) fn process_pdf_with(input: &Path, output: &Path, mapping: &[(String, 
     }
     let matcher = if mapping.is_empty() { None } else { Some(build_matcher(mapping)?) };
     if let Some(matcher) = &matcher {
-        let font = doc.fonts_mut().helvetica();
+        // Hinweg: nur Codes (ASCII), Helvetica genügt. Rückweg: Namen mit
+        // beliebigen Buchstaben, eingebettete Schrift (B4); erst bei Bedarf laden.
+        let mut font: Option<Font> = None;
+        let mut kept = 0;
         let page_count = doc.pages().len();
         for i in 0..page_count {
             let mut page = doc.pages().get(i)?;
@@ -125,11 +145,28 @@ pub(crate) fn process_pdf_with(input: &Path, output: &Path, mapping: &[(String, 
             if hits.is_empty() {
                 continue;
             }
-            for f in &hits {
-                stats.replacements += 1;
-                *stats.per_identifier.entry(f.key.clone()).or_insert(0) += 1;
+            let font = match font {
+                Some(f) => f,
+                None => *font.insert(if opts.anonymize {
+                    Font { token: doc.fonts_mut().helvetica(), unicode: false }
+                } else {
+                    Font { token: doc.fonts_mut().load_true_type_from_bytes(NOTO_SANS, true)?, unicode: true }
+                }),
+            };
+            let applied = rebuild_page(&doc, &mut page, &chars, &text, &hits, font, !opts.anonymize)?;
+            for (f, ok) in hits.iter().zip(applied) {
+                if ok {
+                    stats.replacements += 1;
+                    *stats.per_identifier.entry(f.key.clone()).or_insert(0) += 1;
+                } else {
+                    kept += 1;
+                }
             }
-            rebuild_page(&doc, &mut page, &chars, &text, &hits, font)?;
+        }
+        if kept > 0 {
+            stats.warnings.push(format!(
+                "PDF: {kept} Name(n) hatten auch verkleinert keinen Platz. Dort steht weiter der Platzhalter; bitte von Hand ergänzen."
+            ));
         }
     }
 
@@ -197,12 +234,27 @@ fn rebuild_page<'a>(
     chars: &[PageChar],
     text: &str,
     hits: &[crate::matcher::Found],
-    font: PdfFontToken,
-) -> Result<(), PdfError> {
+    font: Font,
+    back: bool,
+) -> Result<Vec<bool>, PdfError> {
     // Byte-Offset im Text → Zeichenindex
     let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
     let idx = |byte: usize| starts.partition_point(|&b| b < byte);
-    let spans: Vec<(usize, usize, &str)> = hits.iter().map(|f| (idx(f.start), idx(f.end), f.repl.as_str())).collect();
+    let all: Vec<(usize, usize, &str)> = hits.iter().map(|f| (idx(f.start), idx(f.end), f.repl.as_str())).collect();
+    // rechter Rand für eingesetzte Namen (Seitenbreite ohne Rand)
+    let right_edge = page.width().value - 18.0;
+    // Rückweg: Platz für jeden Namen vorab bestimmen; ohne Platz bleibt der
+    // Platzhalter (nicht übermalt, nicht ersetzt)
+    let fits: Vec<Option<Fit>> = all
+        .iter()
+        .map(|&(a, b, repl)| if back { fit(doc, chars, a, b, repl, font, right_edge) } else { Ok(Some(Fit::KEEP)) })
+        .collect::<Result<_, _>>()?;
+    let applied: Vec<bool> = fits.iter().map(Option::is_some).collect();
+    let spans: Vec<(usize, usize, &str)> = all.iter().zip(&fits).filter(|(_, f)| f.is_some()).map(|(s, _)| *s).collect();
+    let fits: Vec<Fit> = fits.into_iter().flatten().collect();
+    if spans.is_empty() {
+        return Ok(applied);
+    }
 
     // Seitendrehung für den Neuaufbau aufheben: Zeichenpositionen, Bild und neue
     // Objekte liegen dann im selben (ungedrehten) Koordinatensystem.
@@ -254,23 +306,22 @@ fn rebuild_page<'a>(
     image_obj.translate(bbox.left(), bbox.bottom())?;
     page.objects_mut().add_image_object(image_obj)?;
 
+    let mut fit_iter = fits.iter();
     for seg in segments(chars, &spans) {
-        let t = winansi(&seg.text);
+        let t = if font.unicode { seg.text.clone() } else { winansi(&seg.text) };
+        let fit = if seg.visible { fit_iter.next().copied() } else { None };
         if t.trim().is_empty() {
             continue;
         }
         // Am Ursprung anlegen, Breite an das Original anpassen, dann verschieben
         // (Skalieren nach dem Verschieben würde auch die Position skalieren).
-        let mut obj = page.objects_mut().create_text_object(
-            PdfPoints::ZERO,
-            PdfPoints::ZERO,
-            &t,
-            font,
-            PdfPoints::new(seg.size.max(1.0)),
-        )?;
+        let size = seg.size.max(1.0) * fit.map_or(1.0, |f| f.size);
+        let mut obj = page.objects_mut().create_text_object(PdfPoints::ZERO, PdfPoints::ZERO, &t, font.token, PdfPoints::new(size))?;
         let width = obj.width().map(|w| w.value).unwrap_or(0.0);
         let target = seg.right - seg.x;
-        let ratio = if width > 0.0 && target > 0.0 {
+        let ratio = if let Some(f) = fit.filter(|_| back) {
+            f.scale
+        } else if width > 0.0 && target > 0.0 {
             if seg.visible {
                 // Ersetzung: höchstens etwas breiter als die Fundstelle, sonst stauchen
                 (target * 1.15 / width).min(1.0)
@@ -296,7 +347,58 @@ fn rebuild_page<'a>(
 
     page.regenerate_content()?;
     page.set_rotation(rotation);
-    Ok(())
+    Ok(applied)
+}
+
+/// Wie ein eingesetzter Name auf dem Rückweg Platz findet (B5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    /// waagrechte Stauchung (1 = keine)
+    scale: f32,
+    /// Faktor für die Schriftgrösse (1 = Originalgrösse)
+    size: f32,
+}
+
+impl Fit {
+    const KEEP: Fit = Fit { scale: 1.0, size: 1.0 };
+}
+
+/// Kleinste Verkleinerung, mit der Text der natürlichen Breite `natural` in
+/// `room` passt: erst stauchen bis `MIN_SCALE`, dann die Schrift bis
+/// `MIN_SIZE`. None, wenn er auch so nicht passt.
+fn shrink(natural: f32, room: f32) -> Option<Fit> {
+    if natural <= room {
+        return Some(Fit::KEEP);
+    }
+    if natural * MIN_SCALE <= room {
+        return Some(Fit { scale: room / natural, size: 1.0 });
+    }
+    let size = room / (natural * MIN_SCALE);
+    (size >= MIN_SIZE).then_some(Fit { scale: MIN_SCALE, size })
+}
+
+/// Platz für den Namen an der Stelle des Platzhalters `chars[a..b]`: zuerst
+/// in dessen Breite; reicht das nicht, bis zum nächsten Text in derselben
+/// Zeile bzw. zum Seitenrand. None: kein Platz, Platzhalter bleibt.
+fn fit(doc: &PdfDocument<'_>, chars: &[PageChar], a: usize, b: usize, repl: &str, font: Font, right_edge: f32) -> Result<Option<Fit>, PdfError> {
+    let Some((x, y, size)) = first_pos(&chars[a..b]) else { return Ok(None) };
+    let Some(first_line) = line_boxes(&chars[a..b]).first().copied() else { return Ok(None) };
+    let probe = PdfPageTextObject::new(doc, repl, font.token, PdfPoints::new(size.max(1.0)))?;
+    let natural = probe.width().map(|w| w.value).unwrap_or(0.0);
+    let own = first_line.2 - x;
+    if let Some(f) = shrink(natural, own) {
+        return Ok(Some(f));
+    }
+    // freier Raum rechts: bis zum nächsten Zeichen derselben Zeile (mit etwas
+    // Abstand) oder bis zum Seitenrand
+    let next = chars[b..]
+        .iter()
+        .take_while(|c| c.ch != '\n' && c.ch != '\r')
+        .filter_map(|c| Some((c.origin?, c.rect?)))
+        .find(|((cx, cy), _)| (cy - y).abs() <= size * 0.5 && *cx > x)
+        .map(|(_, r)| r.left().value - size * 0.3);
+    let room = next.unwrap_or(right_edge) - x;
+    Ok(shrink(natural, room))
 }
 
 /// Umschliessende Rechtecke (links, unten, rechts, oben) je Textzeile.
@@ -841,3 +943,4 @@ mod tests {
         let _ = std::fs::remove_file(&out);
     }
 }
+

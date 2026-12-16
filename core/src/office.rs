@@ -658,6 +658,8 @@ struct PartCtx<'a> {
     pairs: &'a [crate::mapping::Pair],
     /// Excel: Texte aus `sharedStrings.xml`
     shared: &'a [String],
+    /// Excel auf dem Rückweg: Blatt-, Tabellen- und definierte Namen (C4)
+    back: Option<(&'a crate::xlnames::Names, &'a crate::xlnames::Restorer<'a>)>,
 }
 
 /// Ersetzt mit der Form für Bezeichner, wo ein Bindestrich ungültig wäre (D2,
@@ -670,11 +672,18 @@ fn replace_identifiers(xml: &str, ident: &Matcher, hits: &mut Hits) -> String {
     let f = re(&F, r"<((?:[A-Za-z_][\w.-]*:)?)f\b[^>/]*>([^<]+)</(?:[A-Za-z_][\w.-]*:)?f>");
     let tag = re(&TAG, r"<(?:[A-Za-z_][\w.-]*:)?(?:table|worksheetSource)\b[^>]*>");
     let attr = re(&ATTR, r#"\s(?:name|displayName|sheet)="([^"]*)""#);
+    // Formeln Bezug für Bezug: Blattnamen in Anführungszeichen mit
+    // verdoppelten Apostrophen («'Zoé D''Amico'!B1») erst entschlüsseln
+    let xml = &f
+        .replace_all(xml, |c: &regex::Captures| {
+            let whole = &c[0];
+            let content = &c[2];
+            let new = crate::xlnames::anonymize_formula(&textview::unescape_xml(content), ident, hits);
+            let start = c.get(2).expect("Gruppe 2").start() - c.get(0).expect("Gruppe 0").start();
+            format!("{}{}{}", &whole[..start], crate::xlnames::escape_text(&new), &whole[start + content.len()..])
+        })
+        .into_owned();
     let mut groups: Vec<Vec<Seg>> = Vec::new();
-    for c in f.captures_iter(xml) {
-        let m = c.get(2).expect("Gruppe 2");
-        groups.push(vec![Seg::new(m.start(), m.end(), Decode::Xml)]);
-    }
     for t in tag.find_iter(xml) {
         for a in attr.captures_iter(t.as_str()) {
             let m = a.get(1).expect("Gruppe 1");
@@ -682,7 +691,7 @@ fn replace_identifiers(xml: &str, ident: &Matcher, hits: &mut Hits) -> String {
         }
     }
     groups.sort_by_key(|g| g[0].start);
-    textview::replace_groups(xml, &groups, ident, &textview::escape_xml_attr, hits).unwrap_or_else(|| xml.to_string())
+    textview::replace_groups(xml, &groups, ident, &textview::escape_xml_attr, hits).unwrap_or_else(|| xml.clone())
 }
 
 /// Ersetzt in einem XML-Teil. None, wenn sich nichts geändert hat.
@@ -696,8 +705,15 @@ fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, ct
     if name == "[Content_Types].xml" || name == "META-INF/manifest.xml" {
         return (cur != xml).then_some(cur);
     }
+    // Excel zurück: Formeln und Namen vor der allgemeinen Ersetzung schützen
+    let mut slots = Vec::new();
+    if let (OfficeKind::Xlsx, Some((names, restorer))) = (kind, ctx.back) {
+        let (masked, s) = names.mask(&cur, restorer);
+        cur = masked;
+        slots = s;
+    }
     let sheet = kind == OfficeKind::Xlsx && name.starts_with("xl/worksheets/");
-    if sheet {
+    if sheet && ctx.back.is_none() {
         cur = crate::tables::xlsx_rows(&cur, ctx.shared, ctx.pairs, hits);
         cur = convert_numeric_ids(&cur, matcher, hits);
     }
@@ -705,15 +721,18 @@ fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, ct
         cur = crate::tables::ods_rows(&cur, ctx.pairs, hits);
         cur = convert_odf_numeric_ids(&cur, matcher);
     }
-    if kind == OfficeKind::Xlsx || name.contains("/charts/") {
+    if ctx.back.is_none() && (kind == OfficeKind::Xlsx || name.contains("/charts/")) {
         cur = replace_identifiers(&cur, ctx.ident, hits);
     }
     // Blattnamen und definierte Namen: ganzer Teil in der Form für Bezeichner
-    let matcher = if kind == OfficeKind::Xlsx && name == "xl/workbook.xml" { ctx.ident } else { matcher };
+    let matcher = if kind == OfficeKind::Xlsx && name == "xl/workbook.xml" && ctx.back.is_none() { ctx.ident } else { matcher };
     let base = cfg_for(kind);
     let cfg = XmlCfg { xlsx_cells: sheet, ..*base };
     if let Some(new) = textview::replace_groups(&cur, &xml_groups(&cur, &cfg), matcher, &textview::escape_xml_attr, hits) {
         cur = new;
+    }
+    if !slots.is_empty() {
+        cur = crate::xlnames::unmask(&cur, &slots);
     }
     (cur != xml).then_some(cur)
 }
@@ -820,10 +839,27 @@ pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapp
     let matcher = build_matcher(mapping)?;
     let ident = build_matcher(&crate::mapping::identifier_form(mapping))?;
     let pairs = crate::mapping::pairs(mapping);
-    let shared = if kind == OfficeKind::Xlsx { read_shared_strings(input) } else { Vec::new() };
-    let ctx = PartCtx { ident: &ident, pairs: &pairs, shared: &shared };
-    let mut hits = Hits::default();
+    let shared = if kind == OfficeKind::Xlsx && opts.anonymize { read_shared_strings(input) } else { Vec::new() };
     let mut stats = FileStats::default();
+    // Excel zurück: neue Blatt-, Tabellen- und definierte Namen vorab bestimmen
+    let restorer = crate::xlnames::Restorer {
+        matcher: &matcher,
+        table: mapping.iter().any(|(k, _)| k == crate::mapping::MODE_CODES).then(|| crate::codes::CodeTable::new(mapping)),
+    };
+    let names = (kind == OfficeKind::Xlsx && !opts.anonymize).then(|| {
+        let parts = read_parts(input, |n| n == "xl/workbook.xml" || (n.starts_with("xl/tables/") && n.ends_with(".xml")));
+        let workbook = parts.iter().find(|(n, _)| n == "xl/workbook.xml").map(|(_, x)| x.clone()).unwrap_or_default();
+        let tables: Vec<String> = parts.into_iter().filter(|(n, _)| n != "xl/workbook.xml").map(|(_, x)| x).collect();
+        crate::xlnames::Names::collect(&workbook, &tables, &restorer)
+    });
+    if let Some(n) = names.as_ref().filter(|n| n.kept > 0) {
+        stats.warnings.push(format!(
+            "Excel: {} Blatt-, Tabellen- oder Bereichsname(n) wären mit dem echten Namen ungültig (zu lang, doppelt oder mit unerlaubten Zeichen). Dort steht weiter der Platzhalter, auch in den Formeln.",
+            n.kept
+        ));
+    }
+    let ctx = PartCtx { ident: &ident, pairs: &pairs, shared: &shared, back: names.as_ref().map(|n| (n, &restorer)) };
+    let mut hits = Hits::default();
     let mut authors = Authors::default();
     rewrite_zip(input, output, |name, buf| {
         if is_dropped(name) {
@@ -843,6 +879,24 @@ pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapp
     })?;
     stats.merge(FileStats::from_hits(hits));
     Ok(stats)
+}
+
+/// XML-Teile der Eingabe, deren Name `want` erfüllt.
+fn read_parts(input: &Path, want: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let Ok(mut zip) = std::fs::File::open(input).map_err(|_| ()).and_then(|f| zip::ZipArchive::new(f).map_err(|_| ())) else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else { continue };
+        let name = entry.name().to_string();
+        if !want(&name) {
+            continue;
+        }
+        let mut s = String::new();
+        if entry.take(MAX_ENTRY_BYTES).read_to_string(&mut s).is_ok() {
+            out.push((name, s));
+        }
+    }
+    out
 }
 
 /// Texte aus `xl/sharedStrings.xml` der Eingabe (für Tabellenzeilen).

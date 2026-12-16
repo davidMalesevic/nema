@@ -117,7 +117,7 @@ pub fn find_fuzzy(text: &str, mapping: &[(String, String)], threshold: f32) -> V
     // trifft das exakte Matching die Stelle schon? (gecacht über alle Aufrufe)
     let exact = Matcher::cached(mapping, true).ok();
 
-    for (ident, repl) in mapping.iter().filter(|(k, _)| !k.starts_with(crate::mapping::PAIR_MARK)) {
+    for (ident, repl) in mapping.iter().filter(|(k, _)| !crate::mapping::is_control(k)) {
         let n = ident.split_whitespace().count();
         if n == 0 || words.len() < n {
             continue;

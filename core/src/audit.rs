@@ -381,6 +381,8 @@ fn xml_views(xml: &str) -> [String; 3] {
 struct Ctx<'a> {
     needles: &'a Needles,
     out: Vec<Finding>,
+    /// Statt Namen Stellen suchen, die wie ein Code aussehen (Rückweg)
+    codes: bool,
 }
 
 impl Ctx<'_> {
@@ -394,29 +396,45 @@ impl Ctx<'_> {
     /// `line_numbers`: Stelle mit «Zeile N»; `numbers`: auch reine Zahlen
     /// (Matrikelnummern) suchen, nicht in Attributen (dort sind Zahlen Masse).
     fn text(&mut self, file: &Path, location: &str, text: &str, line_numbers: bool, numbers: bool) {
-        for (level, what, line) in self.needles.search_text(text) {
-            if !numbers && what.chars().all(|c| c.is_ascii_digit()) {
-                continue;
+        if self.codes {
+            for what in crate::codes::suspicious(text) {
+                self.add(file, location.to_string(), Level::Fund, what);
             }
-            let loc = if line_numbers { format!("{location}Zeile {line}") } else { location.to_string() };
-            self.add(file, loc, level, what);
+            return;
+        }
+        // Excel verdoppelt Apostrophe in Blattnamen in Formeln («'D''Amico'!A1»)
+        let undoubled = text.contains("''").then(|| text.replace("''", "'"));
+        for t in std::iter::once(text).chain(undoubled.as_deref()) {
+            for (level, what, line) in self.needles.search_text(t) {
+                if !numbers && what.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let loc = if line_numbers { format!("{location}Zeile {line}") } else { location.to_string() };
+                self.add(file, loc, level, what);
+            }
         }
     }
 
     fn binary(&mut self, file: &Path, location: &str, data: &[u8]) {
+        if self.codes {
+            return;
+        }
         for (level, what) in self.needles.search_binary(data) {
             self.add(file, location, level, what);
         }
     }
 
     fn metadata(&mut self, file: &Path, location: &str, problem: impl Into<String>) {
+        if self.codes {
+            return;
+        }
         self.add(file, location, Level::Fund, format!("Metadaten: {}", problem.into()));
     }
 }
 
 /// Prüft alle Dateien in `root` samt Unterordnern (auch Datei- und Ordnernamen).
 pub fn check_folder(root: &Path, needles: &Needles) -> std::io::Result<Vec<Finding>> {
-    let mut ctx = Ctx { needles, out: Vec::new() };
+    let mut ctx = Ctx { needles, out: Vec::new(), codes: false };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for e in std::fs::read_dir(&dir)? {
@@ -440,13 +458,32 @@ pub fn check_folder(root: &Path, needles: &Needles) -> std::io::Result<Vec<Findi
 
 /// Prüft eine einzelne Datei.
 pub fn check_file(path: &Path, needles: &Needles) -> std::io::Result<Vec<Finding>> {
-    let mut ctx = Ctx { needles, out: Vec::new() };
+    let mut ctx = Ctx { needles, out: Vec::new(), codes: false };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let rel = PathBuf::from(&name);
     ctx.text(&rel, "Dateiname", &name, false, true);
     let data = std::fs::read(path)?;
     check_bytes(&mut ctx, &rel, &name, &data, "", 0);
     Ok(ctx.out)
+}
+
+/// Stellen in einer Datei (samt Dateiname), die wie ein Code aussehen, auch
+/// fehlerhafte (siehe `codes::suspicious`): nach dem Rückweg das, was nicht
+/// zurückgeholt wurde. Jeder Text einmal, in der Reihenfolge des Auftretens.
+pub fn suspicious_codes(path: &Path) -> std::io::Result<Vec<String>> {
+    let empty = Needles::new(Vec::<String>::new());
+    let mut ctx = Ctx { needles: &empty, out: Vec::new(), codes: true };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let rel = PathBuf::from(&name);
+    ctx.text(&rel, "Dateiname", &name, false, true);
+    check_bytes(&mut ctx, &rel, &name, &std::fs::read(path)?, "", 0);
+    let mut out: Vec<String> = Vec::new();
+    for f in ctx.out {
+        if !out.contains(&f.what) {
+            out.push(f.what);
+        }
+    }
+    Ok(out)
 }
 
 const MAX_DEPTH: u8 = 4;

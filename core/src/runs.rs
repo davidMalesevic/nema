@@ -89,6 +89,10 @@ pub struct RunRecord {
     pub direction: RunDirection,
     pub created_at: DateTime<Utc>,
     pub entries: Vec<RunEntry>,
+    /// Hinweise zum ganzen Lauf, ohne Namen (z.B. Personen aus dem letzten
+    /// Export, die in der Rückgabe fehlen; nur Codes)
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// Namensanfang der Export-Ordner (neutral, ohne Bezeichnung).
@@ -179,19 +183,62 @@ pub fn safe_folder_name(label: &str) -> String {
 
 /// Aus den ersetzten Bezeichnern die tatsächlich verwendeten Ziel-Tokens
 /// (Pseudonyme) ableiten — ohne Klarnamen zu loggen.
-fn used_tokens(per_identifier: &std::collections::HashMap<String, usize>, mapping: &[(String, String)]) -> Vec<String> {
+/// Ersetzte Platzhalter fürs Protokoll: beim Export die Codes (Werte), beim
+/// Rückweg die gefundenen Codes bzw. erfundenen Namen (Schlüssel), nie die
+/// eingesetzten Klarnamen.
+fn used_tokens(per_identifier: &std::collections::HashMap<String, usize>, mapping: &[(String, String)], direction: RunDirection) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (k, count) in per_identifier {
         if *count == 0 {
             continue;
         }
-        if let Some((_, v)) = mapping.iter().find(|(mk, _)| mk.to_lowercase() == k.to_lowercase()) {
+        if let Some((mk, v)) = mapping.iter().find(|(mk, _)| mk.to_lowercase() == k.to_lowercase()) {
+            let v = if direction == RunDirection::Anonymize { v } else { mk };
             if !out.contains(v) {
                 out.push(v.clone());
             }
         }
     }
     out.sort();
+    out
+}
+
+/// Enthält die Datei (samt Name) einen Code dieses Projekts?
+fn has_codes(path: &Path, table: &crate::codes::CodeTable) -> bool {
+    let tokens = crate::audit::suspicious_codes(path).unwrap_or_default();
+    tokens.iter().any(|t| {
+        let n = crate::codes::normalize(t);
+        table.contains(&n) || n.get(..6).is_some_and(|base| table.contains(base))
+    })
+}
+
+/// Hinweise nach dem Rückweg einer Datei (ohne Namen, nur Codes).
+fn return_warnings(vault: &crate::project::ProjectVault, input: &Path, output: &Path, old: bool, stats: &formats::FileStats, table: &crate::codes::CodeTable) -> Vec<String> {
+    let mut out = Vec::new();
+    if old {
+        out.push("Keine Codes gefunden: alte Platzhalter (erfundene Namen) ersetzt, nur in genau dieser Schreibweise. Einzelne Wörter können falsch ersetzt sein, bitte durchsehen.".to_string());
+    }
+    // Was noch wie ein Code aussieht, wurde nicht zurückgeholt (D5)
+    let left = crate::audit::suspicious_codes(output).unwrap_or_default();
+    if !left.is_empty() {
+        out.push(format!(
+            "{} Stelle(n) sehen aus wie ein Code, gehören aber zu keinem Eintrag dieses Projekts oder konnten nicht eingesetzt werden; sie stehen noch da: {}. Bitte von Hand prüfen.",
+            left.len(),
+            left.join(", ")
+        ));
+    }
+    // Zuordnung: Code im Dateinamen gegen den einzigen Personen-Code im Inhalt
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let in_name: Vec<String> = table.find_all(&stem).into_iter().map(|h| h.code).collect();
+    let name_persons = persons_of(vault, &in_name);
+    let content_persons = persons_of(vault, stats.per_identifier.keys());
+    if let ([(n, name_code)], [(c, content_code)]) = (name_persons.as_slice(), content_persons.as_slice()) {
+        if n != c {
+            out.push(format!(
+                "Der Code im Dateinamen ({name_code}) passt nicht zum einzigen Personen-Code im Inhalt ({content_code}). Bitte prüfen, ob die KI die Codes verwechselt hat."
+            ));
+        }
+    }
     out
 }
 
@@ -232,6 +279,7 @@ pub fn export_anonymized(
         out_root,
         in_root: None,
         mapping: &mapping,
+        legacy: &[],
         direction: RunDirection::Anonymize,
         suffix: "_anonym",
     })?;
@@ -252,7 +300,52 @@ pub fn export_anonymized(
     Ok(Export { record, folder, outputs, findings, preexisting })
 }
 
-fn log_and_return(store: &VaultStore, (record, folder, _): (RunRecord, PathBuf, Vec<Option<PathBuf>>)) -> Result<(RunRecord, PathBuf), RunError> {
+/// Personen (Grundcode `LE-…`) zu den Codes in `codes`.
+fn persons_of<'a>(vault: &crate::project::ProjectVault, codes: impl IntoIterator<Item = &'a String>) -> Vec<(Uuid, String)> {
+    let mut out: Vec<(Uuid, String)> = Vec::new();
+    for c in codes {
+        let n = crate::codes::normalize(c);
+        let Some(p) = vault.placeholders.iter().find(|p| crate::codes::normalize(&p.code) == n) else { continue };
+        let Some(id) = p.person_id else { continue };
+        let Some(base) = vault.code_for(id) else { continue };
+        if !out.iter().any(|(i, _)| *i == id) {
+            out.push((id, base.to_string()));
+        }
+    }
+    out
+}
+
+/// Für die Anzeige (nur im Arbeitsspeicher, nie im Protokoll): Grundcodes
+/// von Personen in einem Hinweis mit Namen ergänzen, «LE-K7M» →
+/// «LE-K7M (Nina Muster)».
+pub fn with_names(vault: &crate::project::ProjectVault, text: &str) -> String {
+    let mut out = text.to_string();
+    for p in &vault.persons {
+        if let Some(code) = vault.code_for(p.id) {
+            let re = regex::Regex::new(&format!(r"{}\b(?:[-_](?:VN|NN))?", regex::escape(code))).expect("gültig");
+            out = re.replace_all(&out, |c: &regex::Captures| format!("{} ({})", &c[0], p.full_name())).into_owned();
+        }
+    }
+    out
+}
+
+/// Rückweg: Personen aus dem letzten Export, die in der Rückgabe fehlen,
+/// melden; dann protokollieren.
+fn finish_return(store: &VaultStore, vault: &crate::project::ProjectVault, (mut record, folder, _): (RunRecord, PathBuf, Vec<Option<PathBuf>>)) -> Result<(RunRecord, PathBuf), RunError> {
+    let runs = store.list_runs().unwrap_or_default();
+    if let Some(last) = runs.iter().rev().find(|r| r.project_id == vault.id && r.direction == RunDirection::Anonymize) {
+        let exported = persons_of(vault, last.entries.iter().flat_map(|e| &e.replaced_tokens));
+        let returned = persons_of(vault, record.entries.iter().flat_map(|e| &e.replaced_tokens));
+        let mut missing: Vec<String> = exported.into_iter().filter(|(id, _)| !returned.iter().any(|(r, _)| r == id)).map(|(_, c)| c).collect();
+        missing.sort();
+        if !missing.is_empty() {
+            record.notes.push(format!(
+                "{} Person(en) aus dem letzten Export kommen in der Rückgabe nicht vor: {}. Fehlt eine Datei, oder hat die KI Codes verwechselt?",
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
+    }
     store.log_run(&record)?;
     Ok((record, folder))
 }
@@ -269,6 +362,7 @@ pub fn deanonymize_folder(
 ) -> Result<(RunRecord, PathBuf), RunError> {
     let vault = load(store, project_id)?;
     let mapping = mapping::deanonymize_mapping(&vault);
+    let legacy = mapping::legacy_mapping(&vault);
     let files = collect_supported(folder)?;
     if files.is_empty() {
         return Err(RunError::NoDocuments(folder.display().to_string()));
@@ -280,10 +374,11 @@ pub fn deanonymize_folder(
         out_root: out_dir,
         in_root: Some(folder),
         mapping: &mapping,
+        legacy: &legacy,
         direction: RunDirection::Deanonymize,
         suffix: "_deanonym",
     })?;
-    log_and_return(store, r)
+    finish_return(store, &vault, r)
 }
 
 /// De-anonymisiert einzelne Dateien (z.B. per Drag & Drop) in einen neuen
@@ -297,6 +392,7 @@ pub fn deanonymize_files(
 ) -> Result<(RunRecord, PathBuf), RunError> {
     let vault = load(store, project_id)?;
     let mapping = mapping::deanonymize_mapping(&vault);
+    let legacy = mapping::legacy_mapping(&vault);
     // Für die Pfade im Protokoll: gemeinsamer Elternordner der Dateien.
     let common = common_parent(files);
     let r = run_files(&RunParams {
@@ -306,10 +402,11 @@ pub fn deanonymize_files(
         out_root: out_dir,
         in_root: common.as_deref(),
         mapping: &mapping,
+        legacy: &legacy,
         direction: RunDirection::Deanonymize,
         suffix: "_deanonym",
     })?;
-    log_and_return(store, r)
+    finish_return(store, &vault, r)
 }
 
 /// Längster gemeinsamer Elternordner aller Dateien.
@@ -382,13 +479,15 @@ struct RunParams<'a> {
     /// Eingangsordner (De-Anonymisieren), für relative Pfade im Protokoll
     in_root: Option<&'a Path>,
     mapping: &'a [(String, String)],
+    /// Rückweg: Mapping für alte Exporte ohne Codes (siehe `mapping::legacy_mapping`)
+    legacy: &'a [(String, String)],
     direction: RunDirection,
     suffix: &'a str,
 }
 
 /// Verarbeitet die Dateien eines Laufs. Protokolliert noch nicht.
 fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf, Vec<Option<PathBuf>>), RunError> {
-    let RunParams { vault, label, files, out_root, in_root, mapping, direction, suffix } = *p;
+    let RunParams { vault, label, files, out_root, in_root, mapping, legacy, direction, suffix } = *p;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     // Der Export-Ordner geht an die KI: neutraler Name, die Bezeichnung steht nur im Protokoll.
     // Zurück (lokal, mit Klarnamen) darf der Ordner die Bezeichnung tragen.
@@ -399,7 +498,22 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf, Vec<Option<PathBu
     let folder = out_root.join(folder_name);
     std::fs::create_dir_all(&folder)?;
 
-    let outputs = formats::output_paths(files, &folder, mapping, suffix);
+    // Rückweg: Dateien ohne Codes dieses Projekts sind alte Exporte mit
+    // erfundenen Namen. Enthält eine Datei Codes, gelten nur die Codes.
+    let table = crate::codes::CodeTable::new(mapping);
+    let old: Vec<bool> = files
+        .iter()
+        .map(|f| direction == RunDirection::Deanonymize && !legacy.is_empty() && !has_codes(f, &table))
+        .collect();
+    let outputs: Vec<PathBuf> = {
+        let new = formats::output_paths(files, &folder, mapping, suffix);
+        if old.contains(&true) {
+            let by_legacy = formats::output_paths(files, &folder, legacy, suffix);
+            new.into_iter().zip(by_legacy).zip(&old).map(|((n, l), o)| if *o { l } else { n }).collect()
+        } else {
+            new
+        }
+    };
     let opts = match direction {
         RunDirection::Anonymize => formats::Options::ANONYMIZE,
         RunDirection::Deanonymize => formats::Options::DEANONYMIZE,
@@ -407,19 +521,23 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf, Vec<Option<PathBu
     let needles = crate::audit::Needles::from_vault(vault);
     let mut entries = Vec::new();
     let mut written = Vec::new();
-    for (f, out) in files.iter().zip(&outputs) {
+    for ((f, out), old) in files.iter().zip(&outputs).zip(old) {
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let mapping = if old { legacy } else { mapping };
         // Eine defekte Datei bricht den Lauf nicht ab: unfertige Ausgabe weg, melden
-        let (stats, error) = match formats::process_file_with(f, out, mapping, opts) {
+        let (mut stats, error) = match formats::process_file_with(f, out, mapping, opts) {
             Ok(s) => (s, None),
             Err(e) => {
                 let _ = std::fs::remove_file(out);
                 (formats::FileStats::default(), Some(error_text(&e)))
             }
         };
-        let tokens = used_tokens(&stats.per_identifier, mapping);
+        if direction == RunDirection::Deanonymize && error.is_none() {
+            stats.warnings.extend(return_warnings(vault, f, out, old, &stats, &table));
+        }
+        let tokens = used_tokens(&stats.per_identifier, mapping, direction);
         let out_rel = rel_string(out, &folder);
         // Im Protokoll stehen nur pseudonyme Pfade, nie die mit Klarnamen.
         let (logged_source, logged_output) = match direction {
@@ -452,6 +570,7 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf, Vec<Option<PathBu
         direction,
         created_at: Utc::now(),
         entries,
+        notes: Vec::new(),
     };
     Ok((record, folder, written))
 }

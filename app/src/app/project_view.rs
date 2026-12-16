@@ -630,17 +630,28 @@ impl App {
         match runs::deanonymize_files(&store, vault.id, &label, &files, &dirs.with_names) {
             Ok((rec, folder)) => {
                 let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
+                let named = |t: &str| runs::with_names(vault, t);
+                let mut notes: Vec<ResultItem> = Vec::new();
+                for n in &rec.notes {
+                    notes.push(ResultItem { kind: Msg::Warning, head: "Zuordnung prüfen".into(), detail: named(n) });
+                }
+                for e in &rec.entries {
+                    if let Some(err) = &e.error {
+                        notes.push(ResultItem { kind: Msg::Error, head: e.source.clone(), detail: err.clone() });
+                    } else if e.replacements == 0 {
+                        notes.push(ResultItem { kind: Msg::Warning, head: e.source.clone(), detail: "Kein Code dieses Projekts gefunden — stammt die Datei aus einem anderen Projekt?".into() });
+                    }
+                    if !e.warnings.is_empty() {
+                        notes.push(ResultItem { kind: Msg::Warning, head: e.source.clone(), detail: named(&e.warnings.join(" — ")) });
+                    }
+                }
+                let head = if notes.is_empty() { "Fertig — die echten Namen stehen wieder drin." } else { "Fertig, aber bitte die Hinweise unten prüfen." };
                 let mut items = vec![ResultItem {
-                    kind: Msg::Success,
-                    head: "Fertig — die echten Namen stehen wieder drin.".into(),
+                    kind: if notes.is_empty() { Msg::Success } else { Msg::Warning },
+                    head: head.into(),
                     detail: format!("{} Dateien, {} Ersetzungen  →  {}", rec.entries.len(), total, widgets::display_path(&folder)),
                 }];
-                for e in rec.entries.iter().filter(|e| e.replacements == 0) {
-                    items.push(ResultItem { kind: Msg::Warning, head: e.source.clone(), detail: "Kein Pseudonym dieses Projekts gefunden — stammt die Datei aus einem anderen Projekt?".into() });
-                }
-                for e in rec.entries.iter().filter(|e| !e.warnings.is_empty()) {
-                    items.push(ResultItem { kind: Msg::Warning, head: e.source.clone(), detail: e.warnings.join(" — ") });
-                }
+                items.extend(notes);
                 self.set_status(Status::Success, format!("Namen eingesetzt: {} Dateien, {} Ersetzungen", rec.entries.len(), total));
                 self.return_outcome = Some(Outcome { folder, items });
             }

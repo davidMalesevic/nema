@@ -477,6 +477,49 @@ impl ProjectVault {
 mod tests {
     use super::*;
 
+    /// 1000 zufällige Projekte mit je 60 Personen (einige mit gleichem
+    /// Vornamen, also mit MN-Codes) und eines mit 300: alle Codes gültig,
+    /// eindeutig, paarweise in mindestens zwei Zeichen verschieden und nie
+    /// durch einen Zeichendreher ineinander überführbar.
+    #[test]
+    fn random_projects_have_distinct_codes() {
+        fn check(n: usize, round: usize) {
+            let mut v = ProjectVault::new("Test");
+            for i in 0..n {
+                let first = if i % 10 == 0 { "Nina".to_string() } else { format!("Vorname{round}x{i}") };
+                v.persons.push(Person::new(&first, format!("Nachname{i}")));
+            }
+            v.sync_codes().unwrap();
+            let mut cores: Vec<Vec<char>> = v
+                .placeholders
+                .iter()
+                .filter(|p| matches!(p.kind, PlaceholderKind::Full | PlaceholderKind::Ambiguous))
+                .map(|p| {
+                    assert!(pseudonym::is_valid_core(&p.code[3..6]), "{}", p.code);
+                    p.code[3..6].chars().collect()
+                })
+                .collect();
+            let len = cores.len();
+            cores.sort();
+            cores.dedup();
+            assert_eq!(cores.len(), len, "LE und MN eindeutig");
+            for (i, a) in cores.iter().enumerate() {
+                for b in &cores[i + 1..] {
+                    assert!(a.iter().zip(b).filter(|(x, y)| x != y).count() >= 2, "{a:?} {b:?}");
+                    for (x, y) in [(0, 1), (1, 2), (0, 2)] {
+                        let mut t = a.clone();
+                        t.swap(x, y);
+                        assert_ne!(&t, b, "Dreher {a:?} → {b:?}");
+                    }
+                }
+            }
+        }
+        for round in 0..1000 {
+            check(60, round);
+        }
+        check(300, 0);
+    }
+
     #[test]
     fn codes_stable_and_complete() {
         let mut v = ProjectVault::new("Mathe 10a");
