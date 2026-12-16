@@ -48,6 +48,11 @@ Lade die Datei für dein System von der [Release-Seite](https://github.com/david
 | **macOS** 11+ (Intel und Apple Silicon) | `nema-macos-universal.dmg` | DMG öffnen, Nema in den Ordner «Programme» ziehen, von dort starten. |
 | **Linux** x86_64 | `nema-linux-x86_64.AppImage` | Datei ausführbar machen (`chmod +x`) und starten. Braucht GTK 3. |
 
+Zu jedem Release gehört eine Datei `SHA256SUMS`. Damit prüfst du, ob dein
+Download unverändert ist: `shasum -a 256 -c SHA256SUMS --ignore-missing`
+(macOS, Linux) bzw. `Get-FileHash nema-windows-x64.zip` (Windows, Wert mit der
+Datei vergleichen).
+
 Die App ist noch nicht signiert, darum warnen Windows und macOS beim ersten Start:
 
 - **Windows:** Im blauen Fenster «Der Computer wurde durch Windows geschützt» auf

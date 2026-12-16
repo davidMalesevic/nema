@@ -2,7 +2,7 @@
 # Baut ein Linux-AppImage für Nema.
 #
 # Voraussetzungen: cargo (Release-Build), appimagetool, eine libpdfium.so
-# (z.B. via: curl -L -o pdfium.tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz)
+# (z.B. via: curl -L -o pdfium.tgz https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8125/pdfium-linux-x64.tgz)
 #
 # Aufruf:  ./packaging/build-appimage.sh [Pfad-zu-libpdfium.so] [appimagetool]
 set -euo pipefail
@@ -14,7 +14,7 @@ APPIMAGETOOL="${2:-appimagetool}"
 if [ -z "$PDFIUM_SO" ]; then
   echo "Usage: $0 <libpdfium.so> [appimagetool]"
   echo "libpdfium.so bekommst du z.B. so:"
-  echo "  curl -L -o /tmp/pdfium.tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz"
+  echo "  curl -L -o /tmp/pdfium.tgz https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8125/pdfium-linux-x64.tgz"
   echo "  tar xzf /tmp/pdfium.tgz -C /tmp && cp /tmp/lib/libpdfium.so ."
   exit 1
 fi
