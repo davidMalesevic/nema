@@ -115,16 +115,16 @@ fn with_export(app: &mut App, home: &std::path::Path) {
     items[1].selected = false;
     app.review = Some(nema_core::review::Review::from_items(root.join("Nema/Für die KI/PRUEFEN_Nema-Export_20261215-101500"), items));
     app.export_outcome = Some(Outcome {
-        folder: root.join("Nema/Für die KI/Nema-Export_20261215-101500"),
+        folder: root.join("Nema/Für die KI/PRUEFEN_Nema-Export_20261215-101500"),
         items: vec![
             ResultItem {
-                kind: Msg::Success,
-                head: "Fertig — der Export-Ordner enthält nur Pseudonyme.".into(),
-                detail: "4 Dateien, 12 Ersetzungen  →  ~/Dokumente/Schule/Klassenarbeit_2026/Nema/Für die KI/Nema-Export_20261215-101500".into(),
+                kind: Msg::Warning,
+                head: "Fertig, aber bitte prüfen, bevor du den Ordner weitergibst.".into(),
+                detail: "4 Dateien, 12 Ersetzungen  →  ~/Dokumente/Schule/Klassenarbeit_2026/Nema/Für die KI/PRUEFEN_Nema-Export_20261215-101500".into(),
             },
         ],
     });
-    app.set_status(Status::Warning, "Anonymisiert: 4 Dateien, 12 Ersetzungen, 3 mögliche Tippfehler zu prüfen");
+    app.set_status(Status::Warning, "Anonymisiert: 4 Dateien, 12 Ersetzungen, 3 Punkte zu prüfen");
 }
 
 /// Sicherheitsnetz: kein Zugriff auf den echten OS-Schlüsselbund, kein echter Tresor.

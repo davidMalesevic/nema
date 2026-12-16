@@ -14,11 +14,14 @@
 ---
 
 Nema ist eine Desktop-App für Lehrpersonen. Sie ersetzt in Prüfungen und Abgaben
-(Word, PDF, Excel, PowerPoint, OpenDocument, Text, Code und ZIP) die Namen der Lernenden durch Pseudonyme, damit du die Unterlagen einer KI zur
+(Word, PDF, Excel, PowerPoint, OpenDocument, Text, Code und ZIP) die Namen der Lernenden durch Codes wie `LE-K7M`, damit du die Unterlagen einer KI zur
 Bewertung geben kannst, ohne Personendaten herauszugeben. Die bewerteten Unterlagen
 holst du danach zurück, und Nema setzt die echten Namen wieder ein.
 
 Die App sendet selbst nichts ins Internet. Was du der KI gibst, entscheidest du.
+
+> **Gib der KI nur den einzelnen Export-Ordner** (`Nema/Für die KI/Nema-Export_…`),
+> nie den ganzen Projektordner. Dort liegen auch die Originale und «Mit Namen».
 
 ![Projektseite: Klassen wählen, anonymisieren, Namen zurückholen](docs/screenshots/projekt-hell.png)
 
@@ -28,10 +31,10 @@ Nema ist in einer frühen Testphase. Danke, dass du mithilfst.
 
 - **Arbeite mit Kopien**, nicht mit dem einzigen Original einer Prüfung.
 - **Schau den Export an, bevor du ihn weitergibst.** Nema findet Namen in der
-  erfassten Schreibweise. Spitznamen, Handschrift und gescannte PDFs (reine Bilder)
-  erkennt es nicht.
+  erfassten Schreibweise und schlägt ähnliche Schreibweisen zum Prüfen vor.
+  Spitznamen, Handschrift und gescannte PDFs (reine Bilder) erkennt es nicht.
 - **Merk dir das Backup-Passwort.** Ohne Schlüsselbund und ohne Passwort ist der
-  Tresor nicht mehr lesbar, und damit die Zuordnung Pseudonym ↔ Name.
+  Tresor nicht mehr lesbar, und damit die Zuordnung Code ↔ Name.
 - Rückmeldungen gerne als [Issue](https://github.com/davidMalesevic/nema/issues)
   oder direkt an mich: was unklar war, was nicht ersetzt wurde, was abgestürzt ist.
 
@@ -77,9 +80,14 @@ Klassenarbeit 2026/          ← dein Ordner mit den Prüfungen (bleibt unverän
    die Projektseite durch drei Schritte:
    1. **Wer kommt vor?** Die Klassen anklicken, die dazugehören.
    2. **Für die KI anonymisieren.** Die Prüfungen aus dem Ordner sind schon
-      ausgewählt, ein Klick exportiert sie nach `Nema/Für die KI`. Mögliche
-      Tippfehler-Varianten von Namen erscheinen direkt darunter zum Prüfen.
-      Den Export-Ordner gibst du der KI deiner Wahl.
+      ausgewählt, ein Klick exportiert sie nach `Nema/Für die KI`. Darunter
+      erscheint das **Review**: Tippfehler-Varianten, wahrscheinliche
+      Benutzernamen (`nmuster`), Namen, die auch gewöhnliche Wörter sind, und
+      alles, was die Schlusskontrolle im Export noch findet, je mit Datei und
+      Stelle. Du ersetzt einen Punkt durch den vorgeschlagenen Code oder
+      markierst ihn als unbedenklich (gilt nur für diesen Export). Solange
+      etwas offen ist, beginnt der Ordnername mit `PRUEFEN_`.
+      Den Export-Ordner gibst du der KI deiner Wahl, nur diesen Ordner.
    3. **Namen zurückholen.** Die bewerteten Dateien nach `Nema/Von der KI zurück`
       legen (oder ins Fenster ziehen), «Namen einsetzen»: das Ergebnis liegt in
       `Nema/Mit Namen`.
@@ -92,62 +100,127 @@ Klassenarbeit 2026/          ← dein Ordner mit den Prüfungen (bleibt unverän
 
 ## Was ersetzt wird
 
+Jede Person bekommt pro Projekt einen eigenen **Code**, z. B. `LE-K7M`. Derselbe
+Code gilt in allen Dateien des Projekts; in einem anderen Projekt hat die Person
+einen anderen. Aus «Nina Muster hat Aufgabe 3 gelöst» wird «LE-K7M hat Aufgabe 3
+gelöst».
+
+| Im Original | Im Export |
+|---|---|
+| Nina Muster | `LE-K7M` |
+| Muster, Nina | `LE-K7M-NNVN` |
+| Nina (nur Vorname) | `LE-K7M-VN` |
+| Muster (nur Nachname) | `LE-K7M-NN` |
+| nina.muster@schule.ch | `le-k7m-em@anonym.invalid` (bleibt eine gültige Adresse) |
+| Matrikelnummer 21-123-456 | `PN-…` |
+| Vorname, den zwei Personen tragen | `MN-…` (mehrdeutig, kommt beim Rückweg zurück) |
+| Klasse «INF 24a» | `KL-…` |
+| eigener Begriff (Schule, Ort, Lehrperson) | `BG-…` |
+| `nina = 1` in Code (Bezeichner) | `LE_K7M_VN = 1` |
+| Datei `Muster_Nina.docx` | `LE-K7M_anonym.docx` |
+
 - **Personen:** Vollname, «Nachname, Vorname», Vor- und Nachname einzeln, E-Mail-Adresse
-  und Matrikelnummer. Gross- und Kleinschreibung spielt keine Rolle.
+  und Matrikelnummer. Gross- und Kleinschreibung spielt keine Rolle. Ein Name, der
+  auch ein häufiges Wort ist («Max», «Rose»), wird klein geschrieben nicht
+  ersetzt, sondern im Review vorgeschlagen.
 - **Nur ganze Wörter:** «Tim» wird nicht in «Optimierung» ersetzt. Ein Genitiv-s
   gehört dazu («Annas Lösung»).
+- **Tabellenzeilen:** Stehen Vor- und Nachname einer Person in einer Zeile in
+  getrennten Spalten (CSV, Excel, OpenDocument), bekommen beide Zellen denselben
+  Code mit `-VN` bzw. `-NN`, damit die Zeile der Person zugeordnet bleibt.
 - **Klassennamen** der Klassen eines Projekts (ab 4 Zeichen) und **eigene Begriffe**
   wie Schulname, Ort oder Lehrperson (*Klassen & Begriffe*, unten).
-- **Dateinamen:** aus `Müller_Anna.docx` wird z. B. `Lang_Max_anonym.docx`.
-  Der Export-Ordner bekommt einen neutralen Namen. Unterordner (z. B. ein Ordner pro
-  Abgabe) werden mit übersetzten Namen nachgebildet, damit sich zwei `Abgabe.docx`
+- **Datei- und Ordnernamen:** Namen darin werden zu Codes. Der Export-Ordner
+  bekommt einen neutralen Namen. Unterordner (z. B. ein Ordner pro Abgabe)
+  werden mit übersetzten Namen nachgebildet, damit sich zwei `Abgabe.docx`
   nicht überschreiben.
 - **Word (DOCX):** Text in Dokument, Kopf- und Fusszeilen, Fussnoten und Kommentaren,
   auch wenn Word einen Namen intern zerstückelt hat. Änderungsverfolgung wird
-  übernommen, Autor und weitere Metadaten werden entfernt. Auch Alt-Texte von Bildern
-  und Links (`mailto:`) werden übersetzt.
-- **PDF:** Der Text wird direkt umgeschrieben, Metadaten werden entfernt. Namen, die
-  das PDF auf mehrere Textstücke verteilt, meldet Nema als Warnung.
+  übernommen, Autor und weitere Metadaten werden entfernt, auch wenn darin
+  kein Name aus der Liste steht. Auch Alt-Texte von Bildern und Links
+  (`mailto:`) werden übersetzt.
+- **PDF:** Seiten ohne Namen bleiben unverändert. Eine Seite mit Namen baut Nema
+  neu auf: Sie wird als Bild gerendert, die Namen werden im Bild weiss übermalt,
+  die Codes kommen als sichtbarer Text darauf, der übrige Text als unsichtbare
+  Textebene (durchsuchbar und für die KI lesbar). Solche Seiten sehen leicht
+  unschärfer aus als vorher. Metadaten, Anhänge und Kommentarautoren werden
+  entfernt. Namen, die das PDF auf mehrere Textstücke verteilt, meldet Nema.
 - **Excel (XLSX), PowerPoint (PPTX), OpenDocument (ODT, ODS, ODP):** Zellen, Folien,
-  Sprechernotizen, Kommentare, Blattnamen, Tabellen und Diagramme, Alt-Texte, Links
-  und Metadaten. Vorschaubilder werden entfernt. Eine Matrikelnummer in einer
-  Zahlenzelle wird zur Textzelle mit dem Pseudonym.
+  Sprechernotizen, Kommentare, Blattnamen (auch in Formeln), Tabellen und
+  Diagramme, Alt-Texte, Links und Metadaten. Vorschaubilder werden entfernt. Eine
+  Matrikelnummer in einer Zahlenzelle wird zur Textzelle mit dem Code.
 - **Text und Code:** TXT, Markdown, CSV/TSV, JSON, Jupyter-Notebooks, HTML, XML/SVG,
   LaTeX/BibTeX, YAML und gängiger Quellcode (Python, Java, JavaScript/TypeScript, C#,
-  C/C++, SQL, PHP …). Die Zeichenkodierung bleibt erhalten (auch Windows-1252 aus
+  C/C++, SQL, PHP …). Im Quellcode bleibt ein Bezeichner ein gültiger Bezeichner
+  (`LE_K7M`). Die Zeichenkodierung bleibt erhalten (auch Windows-1252 aus
   Excel), maskierte Namen wie `M&uuml;ller` oder `M\u00fcller` werden gefunden.
 - **ZIP** (z. B. Sammel-Download aus Moodle oder Teams): jede Datei darin wird
   einzeln verarbeitet. Dateien in nicht unterstützten Formaten kommen nicht ins
   Ergebnis, Nema meldet sie.
-- **Rückweg:** Bewertungen der KI als Markdown, CSV, JSON, Excel usw. werden genauso
-  de-anonymisiert, auch in Unterordnern.
-- **Tippfehler** («Müler») ersetzt Nema nicht von selbst: sie erscheinen im Tab
-  *Review* und werden erst nach deiner Bestätigung übernommen.
+- **Rückweg:** Nema sucht in den bewerteten Dateien die Codes dieses Projekts,
+  auch klein geschrieben, mit anderem Bindestrich oder am Zeilenende umbrochen,
+  und setzt die Namen ein. Text, der nur fast wie ein Code aussieht
+  («LE K7M», «LE-K7MN»), ersetzt Nema nicht, sondern meldet ihn. Codes sind so
+  gewählt, dass ein vertauschtes oder falsches Zeichen nie einen anderen
+  gültigen Code ergibt. Fehlt eine Person aus dem Export in der Rückgabe, steht
+  das im Ergebnis.
+- **Tippfehler** («Müler») ersetzt Nema nicht von selbst: Sie erscheinen im
+  Review und werden erst nach deiner Bestätigung übernommen, auch in Datei-
+  und Ordnernamen.
 
-Jede Person bekommt pro Projekt ein eigenes Pseudonym. Dasselbe Pseudonym gilt in
-allen Dateien des Projekts, in einem anderen Projekt heisst die Person anders.
+### Code-Format: Anweisung für die KI
+
+Diesen Absatz kannst du der KI zusammen mit dem Export geben:
+
+```text
+Die Namen der Lernenden sind durch Codes ersetzt, z. B. LE-K7M. Ein Code besteht
+aus zwei Buchstaben, einem Bindestrich und drei Zeichen, manchmal mit einer
+Endung (LE-K7M-VN, LE-K7M-NN, LE-K7M-NNVN). In Programmcode steht er mit
+Unterstrichen (LE_K7M_VN), E-Mail-Adressen sehen so aus: le-k7m-em@anonym.invalid.
+Andere Präfixe: MN, KL, BG, PN.
+- Übernimm jeden Code genau so, wie er im Text steht: gleiche Buchstaben,
+  gleiche Bindestriche, gleiche Endung.
+- Kürze keinen Code, übersetze ihn nicht, ergänze ihn nicht und erfinde keine
+  neuen Codes oder Namen.
+- Wenn du eine Person nennst, verwende ihren Code. Schreibe den Code nicht in
+  Anführungszeichen und trenne ihn nicht über zwei Zeilen.
+```
 
 ### Grenzen
 
-- Gescannte PDFs und Bilder werden nicht verarbeitet.
+- **Nur was in der Liste steht:** Nema sucht die erfassten Namen, Klassen und
+  Begriffe. Hinweise auf eine Person im Antworttext, etwa der eigene Lehrbetrieb,
+  der Wohnort oder ein Hobby, werden nur ersetzt, wenn du sie als *Begriff*
+  erfasst hast. Die Meldung «In diesem Export wurden keine Namen aus deiner Liste
+  gefunden» ist darum keine Garantie, dass der Export keine Personendaten enthält.
+- **Bilder:** Handschrift, Gesichter und Text in Bildern (auch gescannte PDFs)
+  erkennt Nema nicht.
+- **Reihenfolge:** Die Reihenfolge von Zeilen, Dateien und Abgaben bleibt erhalten.
+  Ist eine Liste alphabetisch nach Namen sortiert, lässt sich daraus ein Name
+  erraten.
+- **Pseudonymisiert, nicht anonym:** Solange die Zuordnung Code ↔ Name im Tresor
+  existiert, sind die Daten pseudonymisiert und nicht anonym im strengen Sinn.
 - Alte Office-Formate (DOC, XLS, PPT), RTF, Apple-Formate und E-Mails verarbeitet
   Nema nicht. Beim Hinzufügen steht, wie man sie umwandelt.
 - Reine Zahlen ersetzt Nema nur in sichtbarem Text, nicht in Formeln oder internen
   Werten der Office-Dateien.
 - Andere Schreibweisen (Spitznamen, «INF24a» statt «INF 24a», gebeugte Formen wie
-  «Müllern») werden nicht exakt erkannt.
+  «Müllern») werden nicht exakt erkannt. Ähnliche Schreibweisen schlägt das
+  Review vor, Spitznamen nicht.
 - Sehr kurze Klassennamen wie «3b» bleiben stehen, weil sonst auch «Aufgabe 3b»
   verändert würde.
+- Hat im PDF ein eingesetzter Name auch verkleinert keinen Platz, bleibt der
+  Code stehen und Nema meldet es.
 
 ## Sicherheit
 
-- Klassen, Namenslisten und die Zuordnung Name ↔ Pseudonym liegen in einem
+- Klassen, Namenslisten und die Zuordnung Name ↔ Code liegen in einem
   **verschlüsselten Tresor** (AES-256-GCM) im Datenordner der App
   (`%APPDATA%\nema`, `~/Library/Application Support/nema`, `~/.local/share/nema`).
 - Der Schlüssel liegt im **Schlüsselbund des Betriebssystems** (Windows Credential
   Manager, macOS Keychain, Linux Secret Service) und zusätzlich, mit deinem
   **Backup-Passwort** geschützt (Argon2id), im Tresor.
-- Das **Protokoll** enthält nur Pseudonyme, Dateinamen und Zähler, keine Klarnamen.
+- Das **Protokoll** enthält nur Codes, Dateinamen ohne Namen und Zähler, keine Klarnamen.
 - Keine Netzwerkzugriffe, keine Telemetrie.
 
 ### Umstellung auf Codes (ab Version 0.2)

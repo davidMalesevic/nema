@@ -246,7 +246,7 @@ impl App {
             widgets::muted(
                 ui,
                 p,
-                "Z.B. Schulname, Ort oder Name der Lehrperson. Sie werden in allen Projekten durch einen Code ersetzt (in jedem Projekt ein anderer) und beim De-Anonymisieren zurückgesetzt. Die Namen der Klassen eines Projekts werden automatisch ersetzt.",
+                "Z.B. Schulname, Ort, Lehrbetriebe oder Name der Lehrperson. Sie werden in allen Projekten durch einen Code ersetzt (in jedem Projekt ein anderer) und beim Zurückholen wieder eingesetzt. Die Namen der Klassen eines Projekts werden automatisch ersetzt. Was hier nicht steht, ersetzt Nema nicht.",
             );
             ui.add_space(4.0);
             if !self.roster.terms.is_empty() {
@@ -291,7 +291,7 @@ impl App {
         if let Some(id) = remove {
             self.roster.remove_term(id);
             if self.roster_changed() {
-                self.set_status(Status::Neutral, "Begriff entfernt. Ältere Unterlagen lassen sich weiterhin de-anonymisieren.");
+                self.set_status(Status::Neutral, "Begriff entfernt. In älteren Unterlagen lässt er sich weiterhin zurückholen.");
             }
         }
     }

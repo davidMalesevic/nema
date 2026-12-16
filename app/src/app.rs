@@ -674,7 +674,7 @@ impl App {
                     let (name, count) = self.vault.as_ref().map(|v| (v.name.clone(), v.persons.len())).unwrap_or_default();
                     (
                         "Projekt löschen?",
-                        format!("Das Projekt «{name}» mit {count} Personen und ihren Pseudonymen wird gelöscht. Die Dateien im Projektordner bleiben, ältere Exporte lassen sich danach aber nicht mehr de-anonymisieren."),
+                        format!("Das Projekt «{name}» mit {count} Personen und ihren Codes wird gelöscht. Die Dateien im Projektordner bleiben, die Namen in älteren Exporten lassen sich danach aber nicht mehr zurückholen."),
                         "Projekt löschen",
                     )
                 }
@@ -814,8 +814,8 @@ impl App {
 impl App {
     fn ui_log(&mut self, ui: &mut Ui, p: &Palette) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        widgets::h2(ui, p, "Nur Pseudonyme, nie Klarnamen");
-        widgets::lede(ui, p, "Verschlüsselt gespeichert. Enthält nur Pseudonyme, Dateinamen und Zähler — keine Klarnamen.");
+        widgets::h2(ui, p, "Nur Codes, nie Klarnamen");
+        widgets::lede(ui, p, "Verschlüsselt gespeichert. Enthält nur Codes, Dateinamen ohne Namen und Zähler — keine Klarnamen.");
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.add_space(8.0);
         let Some(store) = self.store.clone() else {

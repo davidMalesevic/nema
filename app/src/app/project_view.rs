@@ -1,6 +1,6 @@
 //! Projektansicht: ein Projekt = ein Ordner, darin drei Schritte.
 //!
-//! 1. Wer schreibt? (Klassen und Personen mit Pseudonymen)
+//! 1. Wer schreibt? (Klassen und Personen mit Codes)
 //! 2. Für die KI anonymisieren (Prüfungen aus dem Projektordner → `Nema/Für die KI/…`)
 //! 3. Namen zurückholen (bewertete Dateien → `Nema/Mit Namen/…`)
 
@@ -140,8 +140,8 @@ impl App {
         let n = vault.persons.len();
         let sub = match n {
             0 => "Klassen anklicken, deren Lernende vorkommen".to_string(),
-            1 => "1 Person mit Pseudonym".to_string(),
-            n => format!("{n} Personen mit Pseudonymen"),
+            1 => "1 Person mit Code".to_string(),
+            n => format!("{n} Personen mit Codes"),
         };
         let mut goto_classes = false;
         let mut toggle = false;
@@ -170,7 +170,7 @@ impl App {
                 });
             }
             ui.add_space(4.0);
-            let label = if self.show_persons { "Personen & Pseudonyme ausblenden" } else { "Personen & Pseudonyme anzeigen, Einzelperson hinzufügen" };
+            let label = if self.show_persons { "Personen & Codes ausblenden" } else { "Personen & Codes anzeigen, Einzelperson hinzufügen" };
             toggle = widgets::text_link(ui, p, label).clicked();
             if self.show_persons {
                 ui.add_space(4.0);
@@ -236,7 +236,7 @@ impl App {
                 }
             });
             if let Some(id) = to_delete {
-                // Codes und frühere Pseudonyme bleiben für den Rückweg gespeichert
+                // Codes und frühere erfundene Namen bleiben für den Rückweg gespeichert
                 vault.persons.retain(|x| x.id != id);
                 dirty = true;
                 self.set_status(Status::Neutral, "Person entfernt.");
@@ -291,7 +291,7 @@ impl App {
             } else if self.roster.classes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
                 self.set_status(Status::Error, format!("Die Klasse «{name}» gibt es schon."));
             } else {
-                // gleiche Personen-IDs: die Pseudonyme dieses Projekts bleiben gültig
+                // gleiche Personen-IDs: die Codes dieses Projekts bleiben gültig
                 let n = singles.len();
                 let id = self.roster.add_class_with(name.clone(), singles);
                 match store.save_roster(&self.roster) {
@@ -366,6 +366,7 @@ impl App {
             if let Some(outcome) = &self.export_outcome {
                 ui.add_space(8.0);
                 open = outcome_view(ui, p, outcome, "Export-Ordner öffnen");
+                widgets::help(ui, p, "Gib der KI nur diesen einen Export-Ordner, nie den ganzen Projektordner: Dort liegen auch die Originale und «Mit Namen».");
                 if let Some(review) = self.review.as_mut().filter(|r| !r.items.is_empty()) {
                     ui.add_space(8.0);
                     action = review_view(ui, p, review);
@@ -413,7 +414,7 @@ impl App {
                 let mut items = Vec::new();
                 let total: usize = rec.entries.iter().map(|e| e.replacements).sum();
                 let residuals = rec.entries.iter().any(|e| !e.residuals.is_empty());
-                // Einträge, in denen kein Personen-Pseudonym eingesetzt wurde
+                // Einträge, in denen kein Personen-Code eingesetzt wurde
                 let person_tokens: Vec<String> = mapping::person_mapping(vault, true).into_iter().map(|(_, v)| v).collect();
                 let no_person = rec.entries.iter().filter(|e| !e.replaced_tokens.iter().any(|t| person_tokens.contains(t))).count();
                 let summary = format!("{} Dateien, {} Ersetzungen  →  {}", rec.entries.len(), total, widgets::display_path(&folder));
