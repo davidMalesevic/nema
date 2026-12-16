@@ -15,15 +15,22 @@
 //! erzeugen, zerstört bei eingebetteten Teil-Schriften (z.B. PDFs aus Word)
 //! den ganzen Seitentext — darum der Neuaufbau.
 //!
-//! Nach dem Speichern entfernt lopdf Metadaten (Info-Dict, XMP) und nicht mehr
-//! referenzierte Objekte (u.a. die alten Content-Streams mit dem Klarnamen).
+//! Nach dem Speichern bereinigt lopdf das Dokument (`clean_saved`):
+//! - Metadaten: Info-Dict und `/Metadata` (XMP) an allen Objekten,
+//! - alle Zeichenketten (Lesezeichen, Kommentare, Links, Formularfelder) werden
+//!   übersetzt; ändert sich der Text einer Annotation, fällt ihre gespeicherte
+//!   Darstellung (`/AP`) weg und wird vom Programm neu erzeugt,
+//! - Kommentarautoren werden zu «Autor 1», «Autor 2» …, Zeitstempel entfernt,
+//! - Anhänge werden entfernt und gemeldet, JPEG-Bilder von EXIF befreit,
+//! - nicht mehr referenzierte Objekte (u.a. die alten Content-Streams mit dem
+//!   Klarnamen) fallen weg.
 //!
 //! Die PDFium-Bibliothek wird gesucht: Env `NEMA_PDFIUM_LIB`, dann neben der
 //! exe (`libpdfium.so` / `pdfium.dll` / `libpdfium.dylib`), dann System.
 
-use crate::matcher::build_matcher;
+use crate::formats::{FileStats, Options};
+use crate::matcher::{build_matcher, Matcher};
 use pdfium_render::prelude::*;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -42,16 +49,6 @@ pub enum PdfError {
     Image(String),
     #[error("PDFium-Bibliothek nicht gefunden: {0} — bitte libpdfium neben die App legen oder NEMA_PDFIUM_LIB setzen")]
     LibraryNotFound(String),
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct PdfStats {
-    pub replacements: usize,
-    pub per_identifier: HashMap<String, usize>,
-    pub pages_scanned: usize,
-    /// Treffer, die nach der Ersetzung noch im Seitentext der Ausgabe stehen
-    /// (Kontrolle; sollte leer sein) → manuelle Review nötig.
-    pub residual_matches: Vec<String>,
 }
 
 static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
@@ -93,24 +90,35 @@ fn load_pdfium() -> Result<Pdfium, PdfError> {
 const RENDER_DPI: f32 = 200.0;
 const JPEG_QUALITY: u8 = 88;
 
-/// Verarbeitet ein PDF mit dem Mapping (suchtext → ersatz).
-/// Anonymisierung: real→pseudo. De-Anonymisierung: pseudo→real.
-pub fn process_pdf(
-    input: &Path,
-    output: &Path,
-    mapping: &[(String, String)],
-) -> Result<PdfStats, PdfError> {
-    let mut stats = PdfStats::default();
+/// Verarbeitet ein PDF mit dem Mapping (suchtext → ersatz) für den Hinweg.
+pub fn process_pdf(input: &Path, output: &Path, mapping: &[(String, String)]) -> Result<FileStats, PdfError> {
+    process_pdf_with(input, output, mapping, Options::ANONYMIZE)
+}
+
+/// Hat die Seite ein Bild (auch in Formular-XObjects)?
+fn page_has_image(page: &PdfPage<'_>) -> bool {
+    fn any_image<'a>(mut it: impl Iterator<Item = PdfPageObject<'a>>) -> bool {
+        it.any(|o| {
+            o.object_type() == PdfPageObjectType::Image || o.as_x_object_form_object().is_some_and(|f| any_image(f.iter()))
+        })
+    }
+    any_image(page.objects().iter())
+}
+
+pub(crate) fn process_pdf_with(input: &Path, output: &Path, mapping: &[(String, String)], opts: Options) -> Result<FileStats, PdfError> {
+    let mut stats = FileStats::default();
     let pdfium = pdfium_instance()?;
     let mut doc = pdfium.load_pdf_from_file(input, None)?;
 
+    if opts.anonymize {
+        stats.image_pages = doc.pages().iter().filter(page_has_image).count();
+    }
     let matcher = if mapping.is_empty() { None } else { Some(build_matcher(mapping)?) };
     if let Some(matcher) = &matcher {
         let font = doc.fonts_mut().helvetica();
         let page_count = doc.pages().len();
         for i in 0..page_count {
             let mut page = doc.pages().get(i)?;
-            stats.pages_scanned += 1;
             let chars = page_chars(&page)?;
             let text: String = chars.iter().map(|c| c.ch).collect();
             let hits = matcher.find_all(&text);
@@ -127,7 +135,7 @@ pub fn process_pdf(
 
     doc.save_to_file(output)?;
     drop(doc);
-    clean_saved(output)?;
+    clean_saved(output, matcher.as_deref(), opts, &mut stats)?;
 
     // Kontrolle am Ergebnis: steht noch irgendwo ein Suchtext im Seitentext?
     if let Some(matcher) = &matcher {
@@ -135,12 +143,15 @@ pub fn process_pdf(
         for page in doc.pages().iter() {
             let chars = page_chars(&page)?;
             let text: String = chars.iter().map(|c| c.ch).collect();
-            for f in matcher.find_all(&text) {
-                stats.residual_matches.push(text[f.start..f.end].to_string());
-            }
+            stats.residual_matches.extend(residual_placeholders(&text, matcher));
         }
     }
     Ok(stats)
+}
+
+/// Restfunde fürs Protokoll: nur der Platzhalter, nie der gefundene Text (C1).
+fn residual_placeholders(text: &str, matcher: &Matcher) -> Vec<String> {
+    matcher.find_all(text).into_iter().map(|f| f.repl).collect()
 }
 
 /// Ein Zeichen des Seitentexts. `rect`/`origin` fehlen bei von PDFium
@@ -408,13 +419,230 @@ pub fn scan_fuzzy_pdf(
     Ok(hits)
 }
 
-/// Entfernt personenbezogene Metadaten (Info-Dict, XMP-Metadaten) und nicht
-/// mehr referenzierte Objekte (z.B. ersetzte Content-Streams mit Klarnamen).
-fn clean_saved(path: &Path) -> Result<(), PdfError> {
+/// PDF-Textstring lesen: UTF-16BE mit BOM oder PDFDocEncoding (≈ Latin-1).
+pub(crate) fn decode_pdf_text(b: &[u8]) -> String {
+    if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        b.iter().map(|&c| char::from(c)).collect()
+    }
+}
+
+/// PDF-Textstring schreiben: Latin-1, wenn möglich, sonst UTF-16BE mit BOM.
+fn encode_pdf_text(s: &str) -> Vec<u8> {
+    if s.chars().all(|c| (c as u32) < 0x80 || ((c as u32) >= 0xA0 && (c as u32) <= 0xFF)) {
+        s.chars().map(|c| c as u8).collect()
+    } else {
+        let mut out = vec![0xFE, 0xFF];
+        out.extend(s.encode_utf16().flat_map(u16::to_be_bytes));
+        out
+    }
+}
+
+fn name_is(d: &lopdf::Dictionary, key: &[u8], value: &[u8]) -> bool {
+    matches!(d.get(key), Ok(lopdf::Object::Name(n)) if n == value)
+}
+
+/// Annotation (Kommentar, Link, Feld …)? Erkannt an /Subtype und /Rect.
+fn is_annotation(d: &lopdf::Dictionary) -> bool {
+    d.has(b"Subtype") && d.has(b"Rect") && !name_is(d, b"Type", b"XObject")
+}
+
+/// Übersetzt alle Zeichenketten in einem Objekt (rekursiv). Rückgabe: geändert.
+fn replace_strings(obj: &mut lopdf::Object, matcher: &Matcher, stats: &mut FileStats) -> bool {
+    match obj {
+        lopdf::Object::String(bytes, _) => {
+            let text = decode_pdf_text(bytes);
+            let new = matcher.replace_all(&text, |f| {
+                stats.replacements += 1;
+                *stats.per_identifier.entry(f.key.clone()).or_insert(0) += 1;
+            });
+            match new {
+                Some(n) => {
+                    *bytes = encode_pdf_text(&n);
+                    true
+                }
+                None => false,
+            }
+        }
+        lopdf::Object::Array(a) => a.iter_mut().fold(false, |acc, o| replace_strings(o, matcher, stats) | acc),
+        lopdf::Object::Dictionary(d) => d.iter_mut().fold(false, |acc, (_, o)| replace_strings(o, matcher, stats) | acc),
+        lopdf::Object::Stream(s) => s.dict.iter_mut().fold(false, |acc, (_, o)| replace_strings(o, matcher, stats) | acc),
+        _ => false,
+    }
+}
+
+/// Stream-IDs der gespeicherten Darstellung einer Annotation.
+fn appearance_streams(doc: &lopdf::Document, annot: &lopdf::Dictionary) -> Vec<lopdf::ObjectId> {
+    let mut out = Vec::new();
+    let Ok(ap) = annot.get(b"AP") else { return out };
+    let ap = match ap {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+        o => Some(o),
+    };
+    let Some(lopdf::Object::Dictionary(ap)) = ap else { return out };
+    for (_, v) in ap.iter() {
+        match v {
+            lopdf::Object::Reference(id) => match doc.get_object(*id) {
+                Ok(lopdf::Object::Dictionary(states)) => out.extend(states.iter().filter_map(|(_, s)| s.as_reference().ok())),
+                Ok(_) => out.push(*id),
+                Err(_) => {}
+            },
+            lopdf::Object::Dictionary(states) => out.extend(states.iter().filter_map(|(_, s)| s.as_reference().ok())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Bereinigt das gespeicherte PDF (siehe Moduldoku).
+fn clean_saved(path: &Path, matcher: Option<&Matcher>, opts: Options, stats: &mut FileStats) -> Result<(), PdfError> {
+    use lopdf::Object;
     let mut doc = lopdf::Document::load(path)?;
     doc.trailer.remove(b"Info");
-    if let Ok(catalog) = doc.catalog_mut() {
-        catalog.remove(b"Metadata");
+
+    if opts.anonymize {
+        // Anhänge: Namensbaum, zugeordnete Dateien, Dateianhang-Annotationen
+        stats.attachments_removed = doc
+            .objects
+            .values()
+            .filter(|o| match o {
+                Object::Stream(s) => name_is(&s.dict, b"Type", b"EmbeddedFile"),
+                _ => false,
+            })
+            .count();
+        if let Ok(cat) = doc.catalog_mut() {
+            cat.remove(b"AF");
+        }
+        let names_id = doc.catalog().ok().and_then(|c| c.get(b"Names").ok()).and_then(|n| n.as_reference().ok());
+        match names_id {
+            Some(id) => {
+                if let Ok(Object::Dictionary(d)) = doc.get_object_mut(id) {
+                    d.remove(b"EmbeddedFiles");
+                }
+            }
+            None => {
+                if let Ok(cat) = doc.catalog_mut() {
+                    if let Ok(Object::Dictionary(d)) = cat.get_mut(b"Names") {
+                        d.remove(b"EmbeddedFiles");
+                    }
+                }
+            }
+        }
+        let attach: Vec<lopdf::ObjectId> = doc
+            .objects
+            .iter()
+            .filter(|(_, o)| matches!(o, Object::Dictionary(d) if name_is(d, b"Subtype", b"FileAttachment")))
+            .map(|(id, _)| *id)
+            .collect();
+        if !attach.is_empty() {
+            for obj in doc.objects.values_mut() {
+                let annots = match obj {
+                    Object::Dictionary(d) => d.get_mut(b"Annots").ok(),
+                    Object::Array(_) => Some(obj),
+                    _ => None,
+                };
+                if let Some(Object::Array(a)) = annots {
+                    a.retain(|o| !o.as_reference().is_ok_and(|r| attach.contains(&r)));
+                }
+            }
+            for id in &attach {
+                doc.objects.remove(id);
+            }
+        }
+    }
+
+    // Darstellungen, die einen Namen enthalten (vor dem Ändern prüfen)
+    let mut drop_ap: std::collections::HashSet<lopdf::ObjectId> = Default::default();
+    if let Some(m) = matcher {
+        for (id, obj) in &doc.objects {
+            let Object::Dictionary(d) = obj else { continue };
+            if !is_annotation(d) {
+                continue;
+            }
+            for sid in appearance_streams(&doc, d) {
+                if let Ok(Object::Stream(s)) = doc.get_object(sid) {
+                    let content = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                    if !m.find_all(&decode_pdf_text(&content)).is_empty() {
+                        drop_ap.insert(*id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut authors: Vec<Vec<u8>> = Vec::new();
+    let mut need_appearances = false;
+    let ids: Vec<lopdf::ObjectId> = doc.objects.keys().copied().collect();
+    for id in ids {
+        let Some(obj) = doc.objects.get_mut(&id) else { continue };
+        let dict = match obj {
+            Object::Dictionary(d) => Some(d),
+            Object::Stream(s) => Some(&mut s.dict),
+            _ => None,
+        };
+        let mut annot = false;
+        let mut widget = false;
+        if let Some(d) = dict {
+            // XMP-Metadaten und private Programmdaten an jedem Objekt
+            d.remove(b"Metadata");
+            d.remove(b"PieceInfo");
+            if is_annotation(d) {
+                annot = true;
+                widget = name_is(d, b"Subtype", b"Widget");
+                if !widget {
+                    // Autor neutral, aber unterscheidbar; Zeitstempel weg
+                    if let Ok(Object::String(t, _)) = d.get(b"T") {
+                        let n = match authors.iter().position(|a| a == t) {
+                            Some(i) => i + 1,
+                            None => {
+                                authors.push(t.clone());
+                                authors.len()
+                            }
+                        };
+                        d.set("T", Object::string_literal(format!("Autor {n}")));
+                    }
+                    d.remove(b"M");
+                    d.remove(b"CreationDate");
+                }
+            }
+        }
+        let changed = matcher.is_some_and(|m| replace_strings(obj, m, stats));
+        if annot && (changed || drop_ap.contains(&id)) {
+            if let Object::Dictionary(d) = obj {
+                d.remove(b"AP");
+            }
+            need_appearances |= widget;
+        }
+        // EXIF in JPEG-Bildern
+        if opts.anonymize {
+            if let Object::Stream(s) = obj {
+                if name_is(&s.dict, b"Filter", b"DCTDecode") {
+                    if let Some(clean) = crate::images::strip_metadata(&s.content) {
+                        s.set_content(clean);
+                    }
+                }
+            }
+        }
+    }
+    if need_appearances {
+        let acro = doc.catalog().ok().and_then(|c| c.get(b"AcroForm").ok()).cloned();
+        match acro {
+            Some(Object::Reference(id)) => {
+                if let Ok(Object::Dictionary(d)) = doc.get_object_mut(id) {
+                    d.set("NeedAppearances", true);
+                }
+            }
+            Some(Object::Dictionary(_)) => {
+                if let Ok(cat) = doc.catalog_mut() {
+                    if let Ok(Object::Dictionary(d)) = cat.get_mut(b"AcroForm") {
+                        d.set("NeedAppearances", true);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     doc.prune_objects();
     doc.save(path)?;
@@ -547,6 +775,13 @@ mod tests {
         let v: Vec<(&str, bool, f32)> = segs.iter().map(|s| (s.text.as_str(), s.visible, s.y)).collect();
         assert_eq!(v, vec![("Hi ", false, 100.0), ("Leo", true, 100.0), ("ok", false, 80.0)]);
         assert_eq!(segs[1].x, 15.0);
+    }
+
+    #[test]
+    fn c1_residuals_never_contain_found_text() {
+        let m = build_matcher(&[("Nina Muster".into(), "LE-BBB".into())]).unwrap();
+        let r = residual_placeholders("Abgabe von Nina Muster", &m);
+        assert_eq!(r, vec!["LE-BBB".to_string()]);
     }
 
     #[test]

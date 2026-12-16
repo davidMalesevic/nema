@@ -6,7 +6,7 @@
 //! unterstützte Dateien kommen NICHT ins Ergebnis: sie könnten Namen enthalten,
 //! die Nema nicht prüfen kann. Die Warnung nennt nur Anzahl und Endungen.
 
-use crate::formats::{self, FileStats, FormatError};
+use crate::formats::{self, FileStats, FormatError, Options};
 use crate::fuzzy::FuzzyHit;
 use crate::mapping;
 use std::collections::HashSet;
@@ -17,10 +17,10 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Temporärer Arbeitsordner (nur für den eigenen Benutzer lesbar), wird beim
 /// Verlassen gelöscht — die entpackten Dateien enthalten Klarnamen.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         let p = std::env::temp_dir().join(format!("nema-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p)?;
         #[cfg(unix)]
@@ -68,7 +68,10 @@ fn skipped_warning(skipped: &[PathBuf], unreadable: usize) -> Vec<String> {
     out
 }
 
-pub fn process_zip(input: &Path, output: &Path, mapping: &[(String, String)]) -> Result<FileStats, FormatError> {
+pub fn process_zip(input: &Path, output: &Path, mapping: &[(String, String)], opts: Options) -> Result<FileStats, FormatError> {
+    let Some(inner) = opts.nested() else {
+        return Err(FormatError::TooLarge);
+    };
     let tmp = TempDir::new()?;
     let mut archive = ZipArchive::new(std::fs::File::open(input)?)?;
     let mut writer = ZipWriter::new(std::fs::File::create(output)?);
@@ -77,8 +80,9 @@ pub fn process_zip(input: &Path, output: &Path, mapping: &[(String, String)]) ->
     let mut skipped: Vec<PathBuf> = Vec::new();
     let mut unreadable = 0usize;
     let mut used = HashSet::new();
+    let mut total = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         let name = entry.name().to_string();
         if entry.is_dir() || is_junk(&name) {
             continue;
@@ -90,19 +94,22 @@ pub fn process_zip(input: &Path, output: &Path, mapping: &[(String, String)]) ->
         };
         let tmp_in = tmp.0.join(format!("in-{i}.{ext}"));
         let tmp_out = tmp.0.join(format!("out-{i}.{ext}"));
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() {
-            unreadable += 1;
-            continue;
-        }
-        drop(entry);
+        let buf = match crate::office::read_limited(entry, &mut total) {
+            Ok(b) => b,
+            Err(FormatError::TooLarge) => return Err(FormatError::TooLarge),
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
+        };
         std::fs::write(&tmp_in, &buf)?;
-        match formats::process_file(&tmp_in, &tmp_out, mapping) {
+        match formats::process_file_with(&tmp_in, &tmp_out, mapping, inner) {
             Ok(s) => {
                 stats.merge(s);
                 writer.start_file(output_entry_name(&name, mapping, &mut used), options)?;
                 writer.write_all(&std::fs::read(&tmp_out)?)?;
             }
+            Err(FormatError::TooLarge) => return Err(FormatError::TooLarge),
             Err(_) => unreadable += 1,
         }
         let _ = std::fs::remove_file(&tmp_in);
@@ -176,7 +183,7 @@ mod tests {
         }
         let out = tmp("out.zip");
         let mapping = vec![("Anna Müller".to_string(), "Lea Roth".to_string()), ("Anna".to_string(), "Lea".to_string())];
-        let stats = process_zip(&inp, &out, &mapping).unwrap();
+        let stats = process_zip(&inp, &out, &mapping, Options::ANONYMIZE).unwrap();
         assert_eq!(stats.replacements, 2);
         let mut a = ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let names: Vec<String> = a.file_names().map(str::to_string).collect();

@@ -59,6 +59,7 @@ fn demo_store(dir: &std::path::Path) -> VaultStore {
                 replaced_tokens: if i == 0 { tokens.iter().map(|s| s.to_string()).collect() } else { Vec::new() },
                 residuals: Vec::new(),
                 warnings: Vec::new(),
+                error: None,
             })
             .collect(),
     };

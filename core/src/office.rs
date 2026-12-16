@@ -14,6 +14,7 @@
 //! Steht in einer Zahlenzelle genau eine Matrikelnummer, wird die Zelle zu
 //! einer Textzelle mit dem Pseudonym.
 
+use crate::formats::{FileStats, Options};
 use crate::fuzzy::{find_fuzzy, FuzzyHit, DEFAULT_THRESHOLD};
 use crate::matcher::{build_matcher, Matcher};
 use crate::textview::{self, Decode, Hits, Seg};
@@ -26,6 +27,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeKind {
+    /// Word (.docx): wird über `docx` aufgerufen (Änderungsverfolgung, Autoren)
+    Docx,
     Xlsx,
     Pptx,
     /// OpenDocument: Text, Tabelle, Präsentation
@@ -48,6 +51,19 @@ pub(crate) struct XmlCfg {
     /// Excel-Tabellenblatt: `<v>` nur in Formel-Textzellen (t="str") durchsuchen
     pub xlsx_cells: bool,
 }
+
+/// Word: Absätze `w:p` (verschachtelt in Textfeldern), dazu DrawingML-Absätze
+/// in Diagrammen und SmartArt. Alle übrigen Textknoten (Feldcodes, Diagramm-
+/// Caches, customXml) und Attribute werden einzeln durchsucht.
+const DOCX: XmlCfg = XmlCfg {
+    para: &["w:p", "a:p"],
+    text: &["w:t", "a:t"],
+    text_nodes: true,
+    attrs: true,
+    only_attrs: &[],
+    skip_attrs: &[],
+    xlsx_cells: false,
+};
 
 const PPTX: XmlCfg = XmlCfg {
     para: &["a:p"],
@@ -80,8 +96,12 @@ const ODF: XmlCfg = XmlCfg {
     xlsx_cells: false,
 };
 
-/// Elemente, die innerhalb eines Absatzes als Wortgrenze zählen.
-const SPACE_ELEMENTS: [&str; 5] = ["s", "tab", "br", "line-break", "cr"];
+/// Elemente, die innerhalb eines Absatzes als Wortgrenze zählen
+/// (Word: Tabulator, Zeilenumbruch, Wagenrücklauf, absoluter Tabulator).
+const SPACE_ELEMENTS: [&str; 6] = ["s", "tab", "br", "line-break", "cr", "ptab"];
+/// Elemente, die als Bindestrich zählen (Words geschützter Bindestrich).
+/// `w:softHyphen` zählt als nichts und braucht darum keinen Eintrag.
+const HYPHEN_ELEMENTS: [&str; 1] = ["noBreakHyphen"];
 
 /// Reine Zahl («12», «-3.5», «1.71E-2»)? In Attributen und Strukturwerten sind
 /// das IDs, Indizes, Koordinaten oder Zähler: eine gleichlautende
@@ -248,6 +268,8 @@ pub(crate) fn xml_groups(xml: &str, cfg: &XmlCfg) -> Vec<Vec<Seg>> {
         if let Some((_, group)) = paras.last_mut() {
             if cfg.text_nodes && SPACE_ELEMENTS.contains(&local(name)) {
                 group.push(Seg::new(j, j, Decode::Space));
+            } else if cfg.text_nodes && HYPHEN_ELEMENTS.contains(&local(name)) {
+                group.push(Seg::new(j, j, Decode::Hyphen));
             }
         }
         if !self_closing {
@@ -290,6 +312,7 @@ fn push_text(out: &mut Vec<Vec<Seg>>, paras: &mut [(usize, Vec<Seg>)], cfg: &Xml
 
 fn cfg_for(kind: OfficeKind) -> &'static XmlCfg {
     match kind {
+        OfficeKind::Docx => &DOCX,
         OfficeKind::Xlsx => &XLSX,
         OfficeKind::Pptx => &PPTX,
         OfficeKind::Odf => &ODF,
@@ -298,7 +321,7 @@ fn cfg_for(kind: OfficeKind) -> &'static XmlCfg {
 
 fn is_xml_part(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".xml") || n.ends_with(".rels") || n.ends_with(".vml")
+    n.ends_with(".xml") || n.ends_with(".rels") || n.ends_with(".vml") || n.ends_with(".svg")
 }
 
 /// Teile, die ganz wegfallen: Vorschaubilder und eigene Dokumenteigenschaften.
@@ -310,39 +333,263 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("gültiger Regex"))
 }
 
-/// Inhalte der Elemente leeren (Metadaten).
-fn blank_elements(xml: &str, tags: &[&str]) -> String {
-    let mut out = xml.to_string();
-    for tag in tags {
-        let re = Regex::new(&format!("(?s)<{tag}(\\s[^>]*)?>.*?</{tag}>")).expect("gültiger Regex");
-        out = re.replace_all(&out, format!("<{tag}$1></{tag}>").as_str()).into_owned();
-    }
-    out
-}
-
 /// Verweise auf entfernte Teile (Vorschaubild, eigene Eigenschaften) aus `_rels/.rels` streichen.
 pub(crate) fn drop_removed_rels(xml: &str) -> String {
     static REL: OnceLock<Regex> = OnceLock::new();
     re(&REL, r#"<Relationship\b[^>]*Target="/?docProps/(thumbnail\.[a-z]+|custom\.xml)"[^>]*/>"#).replace_all(xml, "").into_owned()
 }
 
-/// Metadaten und Verweise auf entfernte Teile bereinigen, bevor gesucht wird.
-fn sanitize_part(name: &str, xml: &str) -> String {
-    match name {
-        "docProps/core.xml" => blank_elements(xml, &["dc:creator", "cp:lastModifiedBy", "dc:title", "dc:subject", "dc:description", "cp:keywords"]),
-        "docProps/app.xml" => blank_elements(xml, &["Company", "Manager"]),
-        "meta.xml" => {
-            static USER_DEFINED: OnceLock<Regex> = OnceLock::new();
-            let out = blank_elements(xml, &["meta:initial-creator", "dc:creator", "meta:printed-by", "dc:title", "dc:subject", "dc:description", "meta:keyword"]);
-            re(&USER_DEFINED, r"(?s)<meta:user-defined\b[^>]*?(/>|>.*?</meta:user-defined>)").replace_all(&out, "").into_owned()
+/// Kommentarautoren einer Datei: jede Person bekommt eine Nummer, damit
+/// Kommentare verschiedener Personen unterscheidbar bleiben («Autor 1»,
+/// «Autor 2»). Gilt für alle Teile derselben Datei (Word verknüpft
+/// `comments.xml` und `people.xml` über den Namen).
+#[derive(Default)]
+pub(crate) struct Authors(Vec<String>);
+
+impl Authors {
+    fn number(&mut self, name: &str) -> usize {
+        let key = textview::unescape_xml(name).trim().to_lowercase();
+        match self.0.iter().position(|a| *a == key) {
+            Some(i) => i + 1,
+            None => {
+                self.0.push(key);
+                self.0.len()
+            }
         }
-        "_rels/.rels" => drop_removed_rels(xml),
+    }
+    pub(crate) fn label(&mut self, name: &str) -> String {
+        format!("Autor {}", self.number(name))
+    }
+}
+
+/// Zeitstempel, die das Format verlangt, bekommen diesen neutralen Wert.
+pub(crate) const NEUTRAL_DATE: &str = "2000-01-01T00:00:00Z";
+
+const CORE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"></cp:coreProperties>"#;
+
+/// Elemente aus `app.xml`, die bleiben dürfen (Name des Programms, sonst nichts).
+pub(crate) const APP_XML_ALLOWED: [&str; 2] = ["Application", "AppVersion"];
+/// Elemente aus `meta.xml`, die bleiben dürfen.
+pub(crate) const META_XML_ALLOWED: [&str; 1] = ["meta:generator"];
+
+/// Inhalt eines einfachen Elements (ohne Kinder), falls vorhanden.
+fn simple_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = xml.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let close = xml[open..].find(&format!("</{tag}>"))?;
+    let v = &xml[open..open + close];
+    (!v.contains('<')).then_some(v)
+}
+
+/// `app.xml` neu: nur das Programm.
+fn rewrite_app_xml(xml: &str) -> String {
+    let mut out = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#);
+    for tag in APP_XML_ALLOWED {
+        if let Some(v) = simple_element(xml, tag) {
+            out.push_str(&format!("<{tag}>{v}</{tag}>"));
+        }
+    }
+    out.push_str("</Properties>");
+    out
+}
+
+/// `meta.xml` neu: nur das Programm, die ODF-Version bleibt.
+fn rewrite_meta_xml(xml: &str) -> String {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    let version = re(&VERSION, r#"office:version="([^"]*)""#).captures(xml).map_or("1.2".to_string(), |c| c[1].to_string());
+    let mut out = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" office:version="{version}"><office:meta>"#
+    );
+    for tag in META_XML_ALLOWED {
+        if let Some(v) = simple_element(xml, tag) {
+            out.push_str(&format!("<{tag}>{v}</{tag}>"));
+        }
+    }
+    out.push_str("</office:meta></office:document-meta>");
+    out
+}
+
+/// Ersetzt in jedem Start-Tag, das `name_attr` trägt, die Personenangaben:
+/// `name_attr` → «Autor N», `initials_attr` → «AN», `id_attrs` → «autor-N»,
+/// `provider_attrs` → «None»; `drop_attrs` (Zeitstempel) fallen weg.
+struct PersonAttrs<'a> {
+    name_attr: &'a str,
+    initials_attr: &'a [&'a str],
+    id_attrs: &'a [&'a str],
+    provider_attrs: &'a [&'a str],
+    drop_attrs: &'a [&'a str],
+    neutral_date_attrs: &'a [&'a str],
+}
+
+fn neutralize_people(xml: &str, cfg: &PersonAttrs, authors: &mut Authors) -> String {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let tag_re = re(&TAG, r"<[A-Za-z_][^<>]*>");
+    let attr_re = re(&ATTR, r#"\s([A-Za-z_][\w.:-]*)\s*=\s*"([^"]*)""#);
+    tag_re
+        .replace_all(xml, |c: &regex::Captures| {
+            let tag = &c[0];
+            let attrs: Vec<(String, String)> = attr_re.captures_iter(tag).map(|a| (a[1].to_string(), a[2].to_string())).collect();
+            let name = attrs.iter().find(|(k, _)| k == cfg.name_attr).map(|(_, v)| v.clone());
+            let has_drop = attrs.iter().any(|(k, _)| cfg.drop_attrs.contains(&k.as_str()) || cfg.neutral_date_attrs.contains(&k.as_str()));
+            if name.is_none() && !has_drop {
+                return tag.to_string();
+            }
+            let n = name.as_deref().map(|v| authors.number(v));
+            attr_re
+                .replace_all(tag, |a: &regex::Captures| {
+                    let k = &a[1];
+                    let v = if k == cfg.name_attr {
+                        format!("Autor {}", n.unwrap_or(0))
+                    } else if cfg.initials_attr.contains(&k) {
+                        n.map_or("A".into(), |n| format!("A{n}"))
+                    } else if cfg.id_attrs.contains(&k) {
+                        n.map_or("autor".into(), |n| format!("autor-{n}"))
+                    } else if cfg.provider_attrs.contains(&k) {
+                        "None".into()
+                    } else if cfg.neutral_date_attrs.contains(&k) {
+                        NEUTRAL_DATE.into()
+                    } else if cfg.drop_attrs.contains(&k) {
+                        return String::new();
+                    } else {
+                        return a[0].to_string();
+                    };
+                    format!(" {k}=\"{v}\"")
+                })
+                .into_owned()
+        })
+        .into_owned()
+}
+
+/// Inhalt von Elementen durch «Autor N» ersetzen (`<author>`, `<dc:creator>`).
+fn neutralize_element_names(xml: &str, tag_local: &str, authors: &mut Authors) -> String {
+    let re = Regex::new(&format!(r"(?s)<((?:\w+:)?{tag_local})(\s[^>]*)?>([^<]*)</((?:\w+:)?{tag_local})>")).expect("gültiger Regex");
+    re.replace_all(xml, |c: &regex::Captures| {
+        let attrs = c.get(2).map_or("", |m| m.as_str());
+        format!("<{}{attrs}>{}</{}>", &c[1], authors.label(&c[3]), &c[4])
+    })
+    .into_owned()
+}
+
+/// Ganze Elemente entfernen (mit Inhalt oder selbstschliessend).
+fn remove_elements(xml: &str, tags: &[&str]) -> String {
+    let mut out = xml.to_string();
+    for tag in tags {
+        let re = Regex::new(&format!(r"(?s)<{tag}\b[^>]*?(?:/>|>.*?</{tag}>)")).expect("gültiger Regex");
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out
+}
+
+/// Metadaten bereinigen, bevor gesucht wird — unabhängig von der Namensliste:
+/// Eigenschaften werden mit dem kleinsten gültigen Inhalt neu geschrieben,
+/// Autoren, Initialen und Benutzerkennungen neutralisiert (A16).
+fn sanitize_part(name: &str, xml: &str, kind: OfficeKind, authors: &mut Authors) -> String {
+    match name {
+        "docProps/core.xml" => return CORE_XML.to_string(),
+        "docProps/app.xml" => return rewrite_app_xml(xml),
+        "meta.xml" => return rewrite_meta_xml(xml),
+        "_rels/.rels" => return drop_removed_rels(xml),
         "META-INF/manifest.xml" => {
             static THUMB: OnceLock<Regex> = OnceLock::new();
-            re(&THUMB, r#"<manifest:file-entry\b[^>]*manifest:full-path="Thumbnails/[^"]*"[^>]*/>"#).replace_all(xml, "").into_owned()
+            return re(&THUMB, r#"<manifest:file-entry\b[^>]*manifest:full-path="Thumbnails/[^"]*"[^>]*/>"#).replace_all(xml, "").into_owned();
         }
-        _ => xml.to_string(),
+        _ => {}
     }
+    let mut out = xml.to_string();
+    match kind {
+        OfficeKind::Docx if name.starts_with("word/") => {
+            out = crate::docx::accept_revisions(&out);
+            let cfg = PersonAttrs {
+                name_attr: "w:author",
+                initials_attr: &["w:initials"],
+                id_attrs: &[],
+                provider_attrs: &[],
+                drop_attrs: &["w:date", "w16cex:dateUtc"],
+                neutral_date_attrs: &[],
+            };
+            out = neutralize_people(&out, &cfg, authors);
+            if name == "word/people.xml" {
+                out = neutralize_people(&out, &PersonAttrs { name_attr: "w15:author", ..cfg }, authors);
+                out = remove_elements(&out, &["w15:presenceInfo"]);
+            }
+            if name == "word/settings.xml" {
+                // Dokumentvariablen, Pfad zur Vorlage, Seriendruck-Datenquelle
+                out = remove_elements(&out, &["w:docVars", "w:attachedTemplate", "w:mailMerge"]);
+            }
+            if name == "word/commentsExtensible.xml" {
+                out = neutralize_people(&out, &PersonAttrs { name_attr: "-", ..cfg }, authors);
+            }
+        }
+        OfficeKind::Xlsx => {
+            if name == "xl/workbook.xml" {
+                static ABS_PATH_BLOCK: OnceLock<Regex> = OnceLock::new();
+                let block = re(
+                    &ABS_PATH_BLOCK,
+                    r#"(?s)<mc:AlternateContent\b[^>]*>\s*<mc:Choice\b[^>]*>\s*<(?:\w+:)?absPath\b[^>]*?(?:/>|>.*?</(?:\w+:)?absPath>)\s*</mc:Choice>\s*</mc:AlternateContent>"#,
+                );
+                out = block.replace_all(&out, "").into_owned();
+                out = remove_elements(&out, &["x15ac:absPath"]);
+                // Name dessen, der den Schreibschutz gesetzt hat
+                static USER: OnceLock<Regex> = OnceLock::new();
+                static SHARING: OnceLock<Regex> = OnceLock::new();
+                let user = re(&USER, r#"\s(?:userName|algorithmName_userName)="[^"]*""#);
+                out = re(&SHARING, r"<(?:\w+:)?fileSharing\b[^>]*>").replace_all(&out, |c: &regex::Captures| user.replace_all(&c[0], "").into_owned()).into_owned();
+            }
+            if name.starts_with("xl/persons/") {
+                let cfg = PersonAttrs {
+                    name_attr: "displayName",
+                    initials_attr: &[],
+                    id_attrs: &["userId"],
+                    provider_attrs: &["providerId"],
+                    drop_attrs: &[],
+                    neutral_date_attrs: &[],
+                };
+                out = neutralize_people(&out, &cfg, authors);
+            }
+            if name.starts_with("xl/threadedComments/") {
+                let cfg = PersonAttrs { name_attr: "-", initials_attr: &[], id_attrs: &[], provider_attrs: &[], drop_attrs: &["dT"], neutral_date_attrs: &[] };
+                out = neutralize_people(&out, &cfg, authors);
+            }
+            if name.starts_with("xl/comments") {
+                out = neutralize_element_names(&out, "author", authors);
+            }
+            if name.starts_with("xl/revisions/") {
+                let cfg = PersonAttrs { name_attr: "userName", initials_attr: &[], id_attrs: &[], provider_attrs: &[], drop_attrs: &[], neutral_date_attrs: &["dateTime"] };
+                out = neutralize_people(&out, &cfg, authors);
+            }
+        }
+        OfficeKind::Pptx => {
+            if name == "ppt/commentAuthors.xml" || name == "ppt/authors.xml" {
+                let cfg = PersonAttrs {
+                    name_attr: "name",
+                    initials_attr: &["initials"],
+                    id_attrs: &["userId"],
+                    provider_attrs: &["providerId"],
+                    drop_attrs: &[],
+                    neutral_date_attrs: &[],
+                };
+                out = neutralize_people(&out, &cfg, authors);
+            }
+            if name.starts_with("ppt/comments/") {
+                // klassisch: dt freiwillig; modern: created verlangt
+                let cfg = PersonAttrs { name_attr: "-", initials_attr: &[], id_attrs: &[], provider_attrs: &[], drop_attrs: &["dt"], neutral_date_attrs: &["created"] };
+                out = neutralize_people(&out, &cfg, authors);
+            }
+        }
+        OfficeKind::Odf if name.ends_with(".xml") => {
+            // Kommentare und Änderungsverfolgung: Autor, Initialen, Datum
+            out = neutralize_element_names(&out, "creator", authors);
+            out = remove_elements(&out, &["dc:date"]);
+            static INITIALS: OnceLock<Regex> = OnceLock::new();
+            out = re(&INITIALS, r"(?s)<meta:creator-initials>[^<]*</meta:creator-initials>").replace_all(&out, "").into_owned();
+            out = neutralize_local_paths(&out, "xlink:href");
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Excel: Zahlenzelle, die genau eine Matrikelnummer enthält → Textzelle mit Pseudonym.
@@ -402,13 +649,21 @@ fn convert_odf_numeric_ids(xml: &str, matcher: &Matcher) -> String {
 }
 
 /// Ersetzt in einem XML-Teil. None, wenn sich nichts geändert hat.
-fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, hits: &mut Hits) -> Option<String> {
-    let mut cur = sanitize_part(name, xml);
+fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, hits: &mut Hits, authors: &mut Authors) -> Option<String> {
+    let mut cur = sanitize_part(name, xml, kind, authors);
+    if name.to_ascii_lowercase().ends_with(".rels") {
+        cur = replace_external_targets(&cur, matcher, hits);
+        return (cur != xml).then_some(cur);
+    }
+    // Teilnamen im Paket: eine Änderung dort machte die Datei kaputt
+    if name == "[Content_Types].xml" || name == "META-INF/manifest.xml" {
+        return (cur != xml).then_some(cur);
+    }
     let sheet = kind == OfficeKind::Xlsx && name.starts_with("xl/worksheets/");
     if sheet {
         cur = convert_numeric_ids(&cur, matcher, hits);
     }
-    if kind == OfficeKind::Odf && name == "content.xml" {
+    if kind == OfficeKind::Odf && name.ends_with("content.xml") {
         cur = convert_odf_numeric_ids(&cur, matcher);
     }
     let base = cfg_for(kind);
@@ -419,6 +674,66 @@ fn transform_part(name: &str, xml: &str, kind: OfficeKind, matcher: &Matcher, hi
     (cur != xml).then_some(cur)
 }
 
+const LINK_TARGETS: XmlCfg = XmlCfg {
+    para: &[],
+    text: &[],
+    text_nodes: false,
+    attrs: true,
+    only_attrs: &["Target"],
+    skip_attrs: &[],
+    xlsx_cells: false,
+};
+
+/// Beziehungen: nur externe Ziele übersetzen (mailto:, Pfade mit Benutzernamen).
+/// Interne Ziele zeigen auf Teile im Paket; geänderte Namen dort machten die
+/// Datei kaputt.
+pub(crate) fn replace_external_targets(xml: &str, matcher: &Matcher, hits: &mut Hits) -> String {
+    static REL: OnceLock<Regex> = OnceLock::new();
+    re(&REL, r"<(?:\w+:)?Relationship\b[^>]*>")
+        .replace_all(xml, |c: &regex::Captures| {
+            let tag = &c[0];
+            if !tag.contains(r#"TargetMode="External""#) {
+                return tag.to_string();
+            }
+            // lokale Pfade (Vorlage, verknüpfte Dateien) verraten den Benutzernamen
+            let tag = neutralize_local_paths(tag, "Target");
+            let tag = tag.as_str();
+            textview::replace_groups(tag, &xml_groups(tag, &LINK_TARGETS), matcher, &textview::escape_xml_attr, hits).unwrap_or_else(|| tag.to_string())
+        })
+        .into_owned()
+}
+
+/// Ein Verweis auf eine lokale Datei («file:», «C:\», «\\server», «/home»)?
+pub(crate) fn is_local_path(v: &str) -> bool {
+    let v = textview::unescape_xml(v);
+    let b = v.as_bytes();
+    v.to_ascii_lowercase().starts_with("file:")
+        || v.starts_with("\\\\")
+        || v.starts_with('/')
+        || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Neutraler Ersatz für entfernte lokale Pfade.
+pub(crate) const REMOVED_PATH: &str = "file:///entfernt";
+
+/// Lokale Pfade im Attribut `attr` durch `REMOVED_PATH` ersetzen.
+fn neutralize_local_paths(xml: &str, attr: &str) -> String {
+    let re = Regex::new(&format!(r#"(\s{}\s*=\s*")([^"]*)(")"#, regex::escape(attr))).expect("gültiger Regex");
+    re.replace_all(xml, |c: &regex::Captures| {
+        if is_local_path(&c[2]) {
+            format!("{}{REMOVED_PATH}{}", &c[1], &c[3])
+        } else {
+            c[0].to_string()
+        }
+    })
+    .into_owned()
+}
+
+/// Grösste entpackte Grösse eines Teils (Schutz vor ZIP-Bomben).
+pub(crate) const MAX_ENTRY_BYTES: u64 = 512 << 20;
+/// Grösste entpackte Gesamtgrösse eines Archivs.
+pub(crate) const MAX_TOTAL_BYTES: u64 = 2 << 30;
+
 /// Schreibt ein ZIP neu: `f(name, bytes)` liefert den neuen Inhalt, None = Teil weglassen.
 /// Die Kompression je Eintrag bleibt (ODF verlangt `mimetype` unkomprimiert an erster Stelle).
 pub(crate) fn rewrite_zip(
@@ -428,16 +743,15 @@ pub(crate) fn rewrite_zip(
 ) -> Result<(), crate::formats::FormatError> {
     let mut archive = ZipArchive::new(std::fs::File::open(input)?)?;
     let mut writer = ZipWriter::new(std::fs::File::create(output)?);
+    let mut total = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
         let name = entry.name().to_string();
         let method = if entry.compression() == CompressionMethod::Stored { CompressionMethod::Stored } else { CompressionMethod::Deflated };
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        drop(entry);
+        let buf = read_limited(entry, &mut total)?;
         if let Some(new) = f(&name, buf)? {
             writer.start_file(name, SimpleFileOptions::default().compression_method(method))?;
             writer.write_all(&new)?;
@@ -447,29 +761,52 @@ pub(crate) fn rewrite_zip(
     Ok(())
 }
 
-pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapping: &[(String, String)]) -> Result<Hits, crate::formats::FormatError> {
+/// Liest einen ZIP-Eintrag mit Grössengrenzen.
+pub(crate) fn read_limited(entry: impl Read, total: &mut u64) -> Result<Vec<u8>, crate::formats::FormatError> {
+    let mut buf = Vec::new();
+    entry.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut buf)?;
+    *total += buf.len() as u64;
+    if buf.len() as u64 > MAX_ENTRY_BYTES || *total > MAX_TOTAL_BYTES {
+        return Err(crate::formats::FormatError::TooLarge);
+    }
+    Ok(buf)
+}
+
+pub(crate) fn process_office(input: &Path, output: &Path, kind: OfficeKind, mapping: &[(String, String)], opts: Options) -> Result<FileStats, crate::formats::FormatError> {
     let matcher = build_matcher(mapping)?;
     let mut hits = Hits::default();
+    let mut stats = FileStats::default();
+    let mut authors = Authors::default();
     rewrite_zip(input, output, |name, buf| {
         if is_dropped(name) {
             return Ok(None);
+        }
+        if let Some(handled) = crate::embedded::handle(name, &buf, mapping, opts, &mut stats)? {
+            return Ok(Some(handled));
         }
         if !is_xml_part(name) {
             return Ok(Some(buf));
         }
         let Ok(xml) = String::from_utf8(buf.clone()) else { return Ok(Some(buf)) };
-        Ok(Some(match transform_part(name, &xml, kind, &matcher, &mut hits) {
+        Ok(Some(match transform_part(name, &xml, kind, &matcher, &mut hits, &mut authors) {
             Some(new) => new.into_bytes(),
             None => buf,
         }))
     })?;
-    Ok(hits)
+    stats.merge(FileStats::from_hits(hits));
+    Ok(stats)
 }
 
 /// Teile mit sichtbarem Inhalt (für die Tippfehler-Suche; Designs, Schriften
 /// und Metadaten würden nur Fehlalarme wie «Arial» ≈ «Ariel» liefern).
 fn is_content_part(name: &str, kind: OfficeKind) -> bool {
     match kind {
+        OfficeKind::Docx => {
+            name.starts_with("word/")
+                && !["styles", "stylesWithEffects", "fontTable", "settings", "webSettings", "numbering", "people", "theme/", "_rels/"]
+                    .iter()
+                    .any(|p| name["word/".len()..].starts_with(p))
+        }
         OfficeKind::Pptx => ["ppt/slides/", "ppt/notesSlides/", "ppt/comments/"].iter().any(|p| name.starts_with(p)),
         OfficeKind::Xlsx => ["xl/sharedStrings.xml", "xl/worksheets/", "xl/comments", "xl/threadedComments/", "xl/drawings/"]
             .iter()
@@ -500,6 +837,10 @@ fn friendly_part(name: &str) -> String {
         "Inhalt".into()
     } else if name == "styles.xml" {
         "Kopf-/Fusszeilen".into()
+    } else if name.starts_with("word/header") {
+        "Kopfzeile".into()
+    } else if name.starts_with("word/footer") {
+        "Fusszeile".into()
     } else {
         name.to_string()
     }
@@ -509,22 +850,26 @@ pub(crate) fn scan_fuzzy_office(input: &Path, kind: OfficeKind, mapping: &[(Stri
     let mut archive = ZipArchive::new(std::fs::File::open(input)?)?;
     let cfg = XmlCfg { attrs: false, ..*cfg_for(kind) };
     let mut hits = Vec::new();
+    let mut total = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         let name = entry.name().to_string();
         if !is_content_part(&name, kind) || !is_xml_part(&name) {
             continue;
         }
-        let mut xml = String::new();
-        if entry.read_to_string(&mut xml).is_err() {
-            continue;
-        }
+        let buf = read_limited(entry, &mut total)?;
+        let Ok(xml) = String::from_utf8(buf) else { continue };
+        let xml = if kind == OfficeKind::Docx { crate::docx::accept_revisions(&xml) } else { xml };
         let sheet = kind == OfficeKind::Xlsx && name.starts_with("xl/worksheets/");
         let cfg = XmlCfg { xlsx_cells: sheet, ..cfg };
-        for group in xml_groups(&xml, &cfg) {
-            let (text, _) = textview::group_text(&xml, &group);
+        for (gi, group) in xml_groups(&xml, &cfg).iter().enumerate() {
+            let (text, _) = textview::group_text(&xml, group);
             for mut h in find_fuzzy(&text, mapping, DEFAULT_THRESHOLD) {
-                h.location = friendly_part(&name);
+                h.location = if kind == OfficeKind::Docx && name == "word/document.xml" {
+                    format!("{name}, Absatz {}", gi + 1)
+                } else {
+                    friendly_part(&name)
+                };
                 hits.push(h);
             }
         }
@@ -625,7 +970,7 @@ pub(crate) mod tests {
                 ("ppt/slides/_rels/slide1.xml.rels", r#"<Relationships><Relationship Id="rId9" TargetMode="External" Target="mailto:anna.mueller@schule.ch"/></Relationships>"#),
             ],
         );
-        let hits = process_office(&inp, &out, OfficeKind::Pptx, &map()).unwrap();
+        let hits = process_office(&inp, &out, OfficeKind::Pptx, &map(), Options::ANONYMIZE).unwrap();
         let slide = read_part(&out, "ppt/slides/slide1.xml").unwrap();
         assert_eq!(slide, r#"<p:sld><a:p><a:r><a:t>Lea Roth</a:t></a:r><a:r><a:rPr b="1"/><a:t></a:t></a:r></a:p><p:cNvPr id="2" descr="Lea Roth am Pult"/></p:sld>"#);
         assert!(read_part(&out, "ppt/notesSlides/notesSlide1.xml").unwrap().contains("lea.roth@anonym.invalid"));
@@ -633,7 +978,8 @@ pub(crate) mod tests {
         assert!(read_part(&out, "docProps/thumbnail.jpeg").is_none(), "Vorschaubild entfernt");
         assert!(!read_part(&out, "_rels/.rels").unwrap().contains("thumbnail"));
         let core = read_part(&out, "docProps/core.xml").unwrap();
-        assert!(!core.contains("Müller") && core.contains("2026"), "{core}");
+        // A16: Eigenschaften neu geschrieben, auch ohne Datum
+        assert!(!core.contains("Müller") && !core.contains("2026") && core.contains("<cp:coreProperties"), "{core}");
         assert_eq!(hits.replacements, 4);
         for f in [&inp, &out] {
             let _ = std::fs::remove_file(f);
@@ -655,7 +1001,7 @@ pub(crate) mod tests {
                 ),
             ],
         );
-        process_office(&inp, &out, OfficeKind::Xlsx, &map()).unwrap();
+        process_office(&inp, &out, OfficeKind::Xlsx, &map(), Options::ANONYMIZE).unwrap();
         let wb = read_part(&out, "xl/workbook.xml").unwrap();
         assert!(wb.contains(r#"name="Roth Lea""#) && wb.contains("'Roth Lea'!$A$1"), "{wb}");
         let ss = read_part(&out, "xl/sharedStrings.xml").unwrap();
@@ -685,7 +1031,7 @@ pub(crate) mod tests {
                 ("META-INF/manifest.xml", r#"<manifest:manifest><manifest:file-entry manifest:full-path="/" manifest:media-type="x"/><manifest:file-entry manifest:full-path="Thumbnails/thumbnail.png" manifest:media-type="image/png"/></manifest:manifest>"#),
             ],
         );
-        process_office(&inp, &out, OfficeKind::Odf, &map()).unwrap();
+        process_office(&inp, &out, OfficeKind::Odf, &map(), Options::ANONYMIZE).unwrap();
         let content = read_part(&out, "content.xml").unwrap();
         assert!(content.contains(r#"Von <text:span text:style-name="T1">Lea</text:span><text:s/>Roth</text:p>"#) || content.contains("Lea Roth"), "{content}");
         assert!(content.contains(r#"<table:table-cell office:value-type="string"><text:p>PN-0000ABCD</text:p>"#), "Matrikel-Zelle wird Textzelle: {content}");

@@ -55,11 +55,16 @@ pub struct RunEntry {
     /// nur Pseudonyme (bzw. beim De-Anonymisieren: die ersetzten Klarnamen
     /// werden NICHT geloggt — hier stehen die Such-Treffer der Gegenrichtung)
     pub replaced_tokens: Vec<String>,
-    /// PDF: Treffer, die nach der Ersetzung noch im Text der Ausgabe standen
+    /// PDF: Platzhalter der Treffer, die nach der Ersetzung noch im Text der
+    /// Ausgabe standen. Nie der gefundene Text.
     pub residuals: Vec<String>,
     /// Hinweise ohne Namen (z.B. im ZIP übersprungene Dateien)
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Die Datei liess sich nicht verarbeiten (Fehlermeldung ohne Namen).
+    /// Es gibt dann keine Ausgabe.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +110,17 @@ fn used_tokens(per_identifier: &std::collections::HashMap<String, usize>, mappin
     }
     out.sort();
     out
+}
+
+/// Fehlermeldung fürs Protokoll. Die Meldungen der Formate nennen keine
+/// Dateiinhalte; Pfade kommen nur bei fehlender PDFium-Bibliothek vor.
+fn error_text(e: &FormatError) -> String {
+    match e {
+        FormatError::Zip(_) => "Datei ist beschädigt oder kein gültiges Archiv".to_string(),
+        FormatError::Pdf(crate::pdf::PdfError::LibraryNotFound(_)) => "PDFium-Bibliothek nicht gefunden".to_string(),
+        FormatError::Pdf(_) => "PDF liess sich nicht lesen oder schreiben".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Exportiert Dateien anonymisiert in einen neuen Lauf-Ordner und loggt den Lauf.
@@ -274,12 +290,23 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf), RunError> {
     std::fs::create_dir_all(&folder)?;
 
     let outputs = formats::output_paths(files, &folder, mapping, suffix);
+    let opts = match direction {
+        RunDirection::Anonymize => formats::Options::ANONYMIZE,
+        RunDirection::Deanonymize => formats::Options::DEANONYMIZE,
+    };
     let mut entries = Vec::new();
     for (f, out) in files.iter().zip(&outputs) {
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let stats = formats::process_file(f, out, mapping)?;
+        // Eine defekte Datei bricht den Lauf nicht ab: unfertige Ausgabe weg, melden
+        let (stats, error) = match formats::process_file_with(f, out, mapping, opts) {
+            Ok(s) => (s, None),
+            Err(e) => {
+                let _ = std::fs::remove_file(out);
+                (formats::FileStats::default(), Some(error_text(&e)))
+            }
+        };
         let tokens = used_tokens(&stats.per_identifier, mapping);
         let out_rel = rel_string(out, &folder);
         // Im Protokoll stehen nur pseudonyme Pfade, nie die mit Klarnamen.
@@ -298,6 +325,7 @@ fn run_files(p: &RunParams<'_>) -> Result<(RunRecord, PathBuf), RunError> {
             replaced_tokens: tokens,
             residuals: stats.residual_matches,
             warnings: stats.warnings,
+            error,
         });
     }
 

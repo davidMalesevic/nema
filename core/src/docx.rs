@@ -1,21 +1,25 @@
 //! DOCX-Anonymisierung und De-Anonymisierung.
 //!
-//! .docx ist ein ZIP aus XML-Teilen. Strategie:
-//! - Text steht in `<w:t>`-Elementen; Namen können über mehrere Runs (w:r)
-//!   verteilt sein. Deshalb wird pro Absatz (w:p) der Gesamttext rekonstruiert,
-//!   dort gesucht und das Pseudonym in den ersten betroffenen Run geschrieben.
-//! - Tracked Changes werden übernommen: w:ins bleibt (und wird anonymisiert),
-//!   w:del fliegt komplett raus.
-//! - Metadaten (Autor, Firma, eigene Properties) werden neutralisiert.
+//! .docx ist ein ZIP aus XML-Teilen. Alle XML-Teile (Text, Kopf- und
+//! Fusszeilen, Kommentare, Fussnoten, Diagramme, SmartArt, customXml …) laufen
+//! durch dieselbe Zerlegung wie Excel und PowerPoint (`office::xml_groups`):
+//! - Ein Absatz (`w:p`) wird über alle Runs hinweg durchsucht. Tabulator,
+//!   Zeilenumbruch (`w:tab`, `w:br`, `w:cr`, `w:ptab`) trennen Wörter,
+//!   `w:noBreakHyphen` zählt als Bindestrich. Absätze in Textfeldern sind
+//!   eigene Absätze, der Text danach gehört wieder zum äusseren.
+//! - Feldcodes, Diagramm-Caches und Attribute (Alt-Texte, Listeneinträge)
+//!   werden einzeln durchsucht, bei Beziehungen nur externe Ziele (mailto:).
+//! - Änderungsverfolgung wird übernommen: Gelöschtes fällt weg, Eingefügtes
+//!   bleibt und wird anonymisiert.
+//! - Autoren, Initialen und Anmeldedaten (`people.xml`) werden neutralisiert,
+//!   Dokumenteigenschaften geleert, eingebettete Office-Dateien rekursiv
+//!   verarbeitet.
 //! - De-Anonymisierung läuft denselben Code mit umgedrehtem Mapping.
 
-use regex::Regex;
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use crate::formats::{FileStats, FormatError, Options};
+use crate::office::{self, OfficeKind};
 use std::path::Path;
 use thiserror::Error;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Error)]
 pub enum DocxError {
@@ -29,449 +33,159 @@ pub enum DocxError {
     Regex(#[from] regex::Error),
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct DocxStats {
-    pub replacements: usize,
-    pub per_identifier: HashMap<String, usize>,
-    pub parts_changed: usize,
+/// Verarbeitet ein DOCX mit dem Mapping (suchtext → ersatz) für den Hinweg.
+pub fn process_docx(input: &Path, output: &Path, mapping: &[(String, String)]) -> Result<FileStats, FormatError> {
+    process_docx_with(input, output, mapping, Options::ANONYMIZE)
 }
 
-/// Verarbeitet ein DOCX mit dem Mapping (suchtext → ersatz).
-/// Anonymisierung: Mapping real→pseudo. De-Anonymisierung: pseudo→real.
-pub fn process_docx(
-    input: &Path,
-    output: &Path,
-    mapping: &[(String, String)],
-) -> Result<DocxStats, DocxError> {
-    let mut stats = DocxStats::default();
-    let matcher = if mapping.is_empty() {
-        None
-    } else {
-        Some(build_matcher_docx(mapping)?)
-    };
-
-    let file = std::fs::File::open(input)?;
-    let mut archive = ZipArchive::new(file)?;
-    let out = std::fs::File::create(output)?;
-    let mut writer = ZipWriter::new(out);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
-        if entry.is_dir() {
-            continue;
-        }
-        // Eigene Dokumenteigenschaften können Namen enthalten, das Vorschaubild
-        // zeigt die erste Seite → ganz verwerfen.
-        if name == "docProps/custom.xml" || name.starts_with("docProps/thumbnail.") {
-            continue;
-        }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-
-        let new_buf = if is_text_part(&name) {
-            match &matcher {
-                Some(matcher) => {
-                    let xml = String::from_utf8(buf)?;
-                    let (new_xml, st) = transform_text_part(&xml, matcher);
-                    merge_stats(&mut stats, st);
-                    // Alt-Texte von Bildern (descr/title); getrennt von w:t, also nie doppelt ersetzt
-                    replace_attrs(new_xml, &ALT_TEXT, matcher, &mut stats).into_bytes()
-                }
-                None => buf,
-            }
-        } else if name.starts_with("word/_rels/") && name.ends_with(".rels") {
-            // Hyperlinks: mailto:anna.mueller@…, Pfade mit Benutzernamen
-            match &matcher {
-                Some(matcher) => replace_attrs(String::from_utf8(buf)?, &LINK_TARGETS, matcher, &mut stats).into_bytes(),
-                None => buf,
-            }
-        } else if name == "_rels/.rels" {
-            crate::office::drop_removed_rels(&String::from_utf8(buf)?).into_bytes()
-        } else if name == "docProps/core.xml" || name == "docProps/app.xml" {
-            let xml = String::from_utf8(buf)?;
-            sanitize_props(&name, &xml).into_bytes()
-        } else {
-            buf
-        };
-
-        writer.start_file(name, options)?;
-        writer.write_all(&new_buf)?;
-    }
-    writer.finish()?;
-    Ok(stats)
+pub(crate) fn process_docx_with(input: &Path, output: &Path, mapping: &[(String, String)], opts: Options) -> Result<FileStats, FormatError> {
+    office::process_office(input, output, OfficeKind::Docx, mapping, opts)
 }
 
-fn merge_stats(stats: &mut DocxStats, st: DocxStats) {
-    stats.replacements += st.replacements;
-    stats.parts_changed += st.parts_changed;
-    for (k, v) in st.per_identifier {
-        *stats.per_identifier.entry(k).or_insert(0) += v;
-    }
+/// Scannt ein DOCX nach unscharfen Namen-Treffern (Tippfehler).
+pub fn scan_fuzzy_docx(input: &Path, mapping: &[(String, String)]) -> Result<Vec<crate::fuzzy::FuzzyHit>, FormatError> {
+    office::scan_fuzzy_office(input, OfficeKind::Docx, mapping)
 }
 
-fn is_text_part(name: &str) -> bool {
-    name == "word/document.xml"
-        || name.starts_with("word/header")
-        || name.starts_with("word/footer")
-        || name == "word/footnotes.xml"
-        || name == "word/endnotes.xml"
-        || name == "word/comments.xml"
-        || name.starts_with("word/glossary/")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Open,
+    Close,
+    Empty,
 }
 
-use crate::matcher::{build_matcher, Matcher};
-use crate::office::{xml_groups, XmlCfg};
-use crate::textview::{self, Hits};
-
-const ALT_TEXT: XmlCfg = XmlCfg {
-    para: &[],
-    text: &[],
-    text_nodes: false,
-    attrs: true,
-    only_attrs: &["descr", "title"],
-    skip_attrs: &[],
-    xlsx_cells: false,
-};
-
-const LINK_TARGETS: XmlCfg = XmlCfg { only_attrs: &["Target"], ..ALT_TEXT };
-
-/// Ersetzt nur in den Attributen aus `cfg.only_attrs`.
-fn replace_attrs(xml: String, cfg: &XmlCfg, matcher: &Matcher, stats: &mut DocxStats) -> String {
-    let mut hits = Hits::default();
-    let out = textview::replace_groups(&xml, &xml_groups(&xml, cfg), matcher, &textview::escape_xml_attr, &mut hits);
-    if out.is_some() {
-        stats.parts_changed += 1;
-    }
-    stats.replacements += hits.replacements;
-    for (k, v) in hits.per_identifier {
-        *stats.per_identifier.entry(k).or_insert(0) += v;
-    }
-    out.unwrap_or(xml)
-}
-
-fn build_matcher_docx(mapping: &[(String, String)]) -> Result<std::sync::Arc<Matcher>, DocxError> {
-    Ok(build_matcher(mapping)?)
-}
-
-/// Ein XML-Textteil (document/header/footer/comments/...): Tracked Changes
-/// übernehmen, Autoren-Attribute neutralisieren, dann Text ersetzen.
-fn transform_text_part(
-    xml: &str,
-    matcher: &Matcher,
-) -> (String, DocxStats) {
-    let mut stats = DocxStats::default();
-    let mut out = accept_revisions(xml);
-    out = sanitize_author_attrs(&out);
-    out = replace_in_paragraphs(&out, matcher, &mut stats);
-    out = replace_in_instr_text(&out, matcher, &mut stats);
-    if out != xml {
-        stats.parts_changed = 1;
-    }
-    (out, stats)
-}
-
-/// Nimmt alle Änderungsverfolgungen an: gelöschte Inhalte (w:del, w:moveFrom)
-/// entfernen, eingefügte (w:ins, w:moveTo) und Änderungs-Metadaten auspacken.
-fn accept_revisions(xml: &str) -> String {
-    let mut out = xml.to_string();
-    let remove_blocks = [
-        "w:del", "w:moveFrom", "w:rPrChange", "w:pPrChange", "w:sectPrChange",
-        "w:tblPrChange", "w:tcPrChange", "w:trPrChange", "w:cellPrChange",
-    ];
-    for tag in remove_blocks {
-        let re = Regex::new(&format!("(?s)<{tag}\\b[^>]*>.*?</{tag}>")).unwrap();
-        out = re.replace_all(&out, "").into_owned();
-    }
-    for tag in ["w:ins", "w:moveTo"] {
-        let open = Regex::new(&format!("<{tag}\\b[^>]*>")).unwrap();
-        out = open.replace_all(&out, "").into_owned();
-        let close = format!("</{tag}>");
-        out = out.replace(&close, "");
-    }
-    out
-}
-
-/// Autoren-Attribute in Kommentaren etc. neutralisieren.
-fn sanitize_author_attrs(xml: &str) -> String {
-    let re = Regex::new("(?s)\\bw:author=\"[^\"]*\"").unwrap();
-    re.replace_all(xml, "w:author=\"anonymisiert\"").into_owned()
-}
-
-/// Dokument-Metadaten (core.xml / app.xml) von personenbezogenen Inhalten befreien.
-fn sanitize_props(name: &str, xml: &str) -> String {
-    let tags: &[&str] = if name == "docProps/core.xml" {
-        &[
-            "dc:creator",
-            "cp:lastModifiedBy",
-            "dc:title",
-            "dc:subject",
-            "dc:description",
-            "cp:keywords",
-        ]
-    } else {
-        &["Company", "Manager"]
-    };
-    let mut out = xml.to_string();
-    for tag in tags {
-        let re = Regex::new(&format!("(?s)<{tag}\\b[^>]*>.*?</{tag}>")).unwrap();
-        out = re.replace_all(&out, format!("<{tag}></{tag}>").as_str()).into_owned();
-    }
-    out
-}
-
-/// Sucht in jedem Absatz (w:p) über alle Runs hinweg und ersetzt.
-fn replace_in_paragraphs(
-    xml: &str,
-    matcher: &Matcher,
-    stats: &mut DocxStats,
-) -> String {
-    let paragraphs = scan_elements(xml, "w:p");
-    let mut out = xml.to_string();
-    // von hinten nach vorne, damit Byte-Offsets gültig bleiben
-    for (elem_start, _cs, _ce, elem_end) in paragraphs.into_iter().rev() {
-        let para = &out[elem_start..elem_end];
-        let (new_para, changed) = replace_in_paragraph(para, matcher, stats);
-        if changed {
-            out.replace_range(elem_start..elem_end, &new_para);
-        }
-    }
-    out
-}
-
-fn replace_in_paragraph(
-    para: &str,
-    matcher: &Matcher,
-    stats: &mut DocxStats,
-) -> (String, bool) {
-    let elems = scan_elements(para, "w:t");
-    if elems.is_empty() {
-        return (para.to_string(), false);
-    }
-    // Gesamttext des Absatzes (unescaped) + Byte-Bereiche der einzelnen w:t-Elemente
-    let mut full_u = String::new();
-    let mut ranges_u: Vec<(usize, usize)> = Vec::new();
-    let mut contents: Vec<String> = Vec::new();
-    for (_es, cs, ce, _ee) in &elems {
-        let c = unescape(&para[*cs..*ce]);
-        ranges_u.push((full_u.len(), full_u.len() + c.len()));
-        full_u.push_str(&c);
-        contents.push(c);
-    }
-
-    let matches: Vec<(usize, usize, String, String)> =
-        matcher.find_all(&full_u).into_iter().map(|f| (f.start, f.end, f.key, f.repl)).collect();
-    if matches.is_empty() {
-        return (para.to_string(), false);
-    }
-
-    // Neue Inhalte pro w:t-Element berechnen. Matches von hinten nach vorne,
-    // damit die Byte-Offsets der linken Matches gültig bleiben. Die Ersetzung
-    // landet nur im ersten betroffenen Element, der Rest des Namens wird entfernt.
-    let mut new_contents: Vec<Option<String>> = vec![None; contents.len()];
-    for (ms, me, key, repl) in matches.iter().rev() {
-        stats.replacements += 1;
-        *stats.per_identifier.entry(key.clone()).or_insert(0) += 1;
-        let first_idx = ranges_u
-            .iter()
-            .position(|(es, ee)| !(*me <= *es || *ms >= *ee))
-            .expect("Match überlappt mindestens ein Element");
-        for (i, c) in contents.iter().enumerate() {
-            let (es, ee) = ranges_u[i];
-            if *me <= es || *ms >= ee {
-                continue; // keine Überlappung
-            }
-            let local_start = ms.saturating_sub(es);
-            let local_end = (*me).min(ee) - es;
-            let cur = new_contents[i].clone().unwrap_or_else(|| c.clone());
-            let mut next = String::new();
-            next.push_str(&cur[..local_start]);
-            if i == first_idx {
-                next.push_str(repl);
-            }
-            next.push_str(&cur[local_end..]);
-            new_contents[i] = Some(next);
-        }
-    }
-
-    // Neue Inhalte in den Absatz splicen (von hinten nach vorne)
-    let mut out = para.to_string();
-    for (i, elem) in elems.iter().enumerate().rev() {
-        if let Some(nc) = &new_contents[i] {
-            let (_, cs, ce, _) = *elem;
-            out.replace_range(cs..ce, &escape_xml(nc));
-        }
-    }
-    (out, true)
-}
-
-/// Feldcodes (w:instrText) einzeln durchsuchen — dort können z.B. Dateipfade
-/// mit Benutzernamen stehen.
-fn replace_in_instr_text(
-    xml: &str,
-    matcher: &Matcher,
-    stats: &mut DocxStats,
-) -> String {
-    let elems = scan_elements(xml, "w:instrText");
-    let mut out = xml.to_string();
-    for (_es, cs, ce, _ee) in elems.into_iter().rev() {
-        let raw = &out[cs..ce];
-        let un = unescape(raw);
-        let new_un = matcher.replace_all(&un, |f| {
-            stats.replacements += 1;
-            *stats.per_identifier.entry(f.key.clone()).or_insert(0) += 1;
-        });
-        if let Some(new_un) = new_un {
-            out.replace_range(cs..ce, &escape_xml(&new_un));
-        }
-    }
-    out
-}
-
-/// Findet alle `<tag ...>inhalt</tag>`-Elemente (nicht selbstschließend).
-/// Rückgabe: (element_start, content_start, content_end, element_end) als Byte-Offsets.
-pub(crate) fn scan_elements(xml: &str, tag: &str) -> Vec<(usize, usize, usize, usize)> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+/// Alle Tags eines XML-Texts: (Start, Ende, Name, Art). Kommentare, CDATA und
+/// Verarbeitungsanweisungen werden übersprungen, `>` in Attributwerten zählt nicht.
+fn tags(xml: &str) -> Vec<(usize, usize, &str, TagKind)> {
+    let b = xml.as_bytes();
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find(&open) {
-        let start = pos + rel;
-        let after = start + open.len();
-        let rest = &xml[after..];
-        let c = rest.chars().next();
-        let handled = match c {
-            // selbstschließend: <w:t/>
-            Some('/') if rest.starts_with("/>") => {
-                pos = after + 2;
-                true
-            }
-            // <w:t> ohne Attribute
-            Some('>') => {
-                let cs = after + 1;
-                if let Some(e) = xml[cs..].find(&close) {
-                    let ce = cs + e;
-                    out.push((start, cs, ce, ce + close.len()));
-                    pos = ce + close.len();
-                } else {
-                    pos = after + 1;
-                }
-                true
-            }
-            // <w:t xml:space="preserve"> mit Attributen
-            Some(ch) if ch.is_whitespace() => {
-                if let Some(gt_rel) = rest.find('>') {
-                    let gt = after + gt_rel;
-                    if xml[..gt].ends_with('/') {
-                        pos = gt + 1;
-                    } else {
-                        let cs = gt + 1;
-                        if let Some(e) = xml[cs..].find(&close) {
-                            let ce = cs + e;
-                            out.push((start, cs, ce, ce + close.len()));
-                            pos = ce + close.len();
-                        } else {
-                            pos = gt + 1;
-                        }
-                    }
-                } else {
-                    pos = after + 1;
-                }
-                true
-            }
-            _ => false,
-        };
-        if !handled {
-            pos = start + open.len();
-        }
-    }
-    out
-}
-
-pub(crate) fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            let decoded = match entity {
-                "amp" => Some("&".to_string()),
-                "lt" => Some("<".to_string()),
-                "gt" => Some(">".to_string()),
-                "quot" => Some("\"".to_string()),
-                "apos" => Some("'".to_string()),
-                num if num.starts_with("#x") || num.starts_with("#X") => u32::from_str_radix(&num[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                num if num.starts_with('#') => num[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                _ => None,
-            };
-            if let Some(d) = decoded {
-                out.push_str(&d);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-pub fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Scannt ein DOCX nach unscharfen Namen-Treffern (Tippfehler), die das exakte
-/// Mapping verpasst. Pro Absatz wird der Text rekonstruiert und per
-/// Fuzzy-Matching durchsucht. Rückgabe: Review-Liste mit Fundstellen.
-pub fn scan_fuzzy_docx(
-    input: &Path,
-    mapping: &[(String, String)],
-) -> Result<Vec<crate::fuzzy::FuzzyHit>, DocxError> {
-    use crate::fuzzy::{find_fuzzy, DEFAULT_THRESHOLD};
-    let file = std::fs::File::open(input)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut hits = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
-        if !is_text_part(&name) {
+    let mut i = 0;
+    while let Some(rel) = xml[i..].find('<') {
+        let s = i + rel;
+        let rest = &xml[s..];
+        let skip_to = |pat: &str| xml[s..].find(pat).map_or(xml.len(), |e| s + e + pat.len());
+        if rest.starts_with("<!--") {
+            i = skip_to("-->");
             continue;
         }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        let xml = String::from_utf8(buf)?;
-        for (pi, (es, _cs, _ce, ee)) in scan_elements(&xml, "w:p").iter().enumerate() {
-            let para = &xml[*es..*ee];
-            let mut text = String::new();
-            for (_a, cs, ce, _b) in scan_elements(para, "w:t") {
-                text.push_str(&unescape(&para[cs..ce]));
-            }
-            for mut h in find_fuzzy(&text, mapping, DEFAULT_THRESHOLD) {
-                h.location = format!("{name}, Absatz {}", pi + 1);
-                hits.push(h);
-            }
+        if rest.starts_with("<![CDATA[") {
+            i = skip_to("]]>");
+            continue;
         }
+        if rest.starts_with("<?") || rest.starts_with("<!") {
+            i = skip_to(">");
+            continue;
+        }
+        let close = rest.starts_with("</");
+        let name_start = s + if close { 2 } else { 1 };
+        let mut j = name_start;
+        while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
+            j += 1;
+        }
+        let name = &xml[name_start..j];
+        let mut quote: Option<u8> = None;
+        while j < b.len() {
+            match (quote, b[j]) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"') | (None, b'\'') => quote = Some(b[j]),
+                (None, b'>') => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let end = (j + 1).min(b.len());
+        let kind = if close {
+            TagKind::Close
+        } else if xml[..end].ends_with("/>") {
+            TagKind::Empty
+        } else {
+            TagKind::Open
+        };
+        out.push((s, end, name, kind));
+        i = end;
     }
-    Ok(hits)
+    out
+}
+
+/// Elemente, die samt Inhalt wegfallen (gelöschter Text, alte Formatierung).
+const REMOVE_BLOCKS: [&str; 9] = [
+    "w:del", "w:moveFrom", "w:rPrChange", "w:pPrChange", "w:sectPrChange",
+    "w:tblPrChange", "w:tcPrChange", "w:trPrChange", "w:cellPrChange",
+];
+/// Elemente, deren Inhalt bleibt (eingefügter Text).
+const UNWRAP: [&str; 2] = ["w:ins", "w:moveTo"];
+
+/// Nimmt alle Änderungsverfolgungen an: gelöschte Inhalte entfernen,
+/// eingefügte auspacken. Ein selbstschliessendes Element (z.B. eine gelöschte
+/// Absatzmarke `<w:del …/>` in `w:rPr`) entfernt nur sich selbst.
+pub(crate) fn accept_revisions(xml: &str) -> String {
+    if !REMOVE_BLOCKS.iter().chain(UNWRAP.iter()).any(|t| xml.contains(&format!("<{t}"))) {
+        return xml.to_string();
+    }
+    let tags = tags(xml);
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < tags.len() {
+        let (s, e, name, kind) = tags[i];
+        if REMOVE_BLOCKS.contains(&name) {
+            match kind {
+                TagKind::Empty | TagKind::Close => cut.push((s, e)),
+                TagKind::Open => {
+                    // passendes Ende suchen, gleichnamige Verschachtelung beachten
+                    let mut depth = 0usize;
+                    let mut k = i;
+                    let mut end = xml.len();
+                    while k < tags.len() {
+                        let (_, ke, kn, kk) = tags[k];
+                        if kn == name {
+                            match kk {
+                                TagKind::Open => depth += 1,
+                                TagKind::Close => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = ke;
+                                        break;
+                                    }
+                                }
+                                TagKind::Empty => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    cut.push((s, end));
+                    i = k;
+                }
+            }
+        } else if UNWRAP.contains(&name) {
+            cut.push((s, e));
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut last = 0;
+    for (s, e) in cut {
+        if s < last {
+            continue;
+        }
+        out.push_str(&xml[last..s]);
+        last = e;
+    }
+    out.push_str(&xml[last..]);
+    out
+}
+
+/// XML-Maskierung für Textinhalt.
+pub fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
     /// Baut ein minimales DOCX (ZIP) mit gegebenem document.xml + core.xml.
     fn make_docx(path: &Path, document_xml: &str, core_xml: &str) {
@@ -529,7 +243,8 @@ mod tests {
         // Metadaten bereinigt, Datum bleibt
         let core = read_docx_part(&outp, "docProps/core.xml");
         assert!(!core.contains("Anna Müller"));
-        assert!(core.contains("2026-01-01"));
+        // A16: auch Zeitangaben fallen weg, core.xml bleibt gültig
+        assert!(!core.contains("2026-01-01") && core.contains("<cp:coreProperties"), "{core}");
         let _ = std::fs::remove_file(&inp);
         let _ = std::fs::remove_file(&outp);
     }
@@ -602,7 +317,7 @@ mod tests {
         let h = read_docx_part(&outp, "word/header1.xml");
         assert!(h.contains("Leo Roth") && !h.contains("Anna Müller"), "header: {h}");
         let c = read_docx_part(&outp, "word/comments.xml");
-        assert!(c.contains("w:author=\"anonymisiert\""), "comments: {c}");
+        assert!(c.contains("w:author=\"Autor 1\"") && !c.contains("Müller"), "comments: {c}");
         let _ = std::fs::remove_file(&inp);
         let _ = std::fs::remove_file(&outp);
     }

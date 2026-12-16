@@ -155,6 +155,30 @@ pub enum FormatError {
     Regex(#[from] regex::Error),
     #[error("Format .{0} wird nicht unterstützt")]
     Unsupported(String),
+    #[error("Datei ist entpackt zu gross")]
+    TooLarge,
+}
+
+/// Wie eine Datei verarbeitet wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Hinweg: Metadaten von Bildern entfernen, PDF-Anhänge entfernen, Bilder melden.
+    pub anonymize: bool,
+    /// Verschachtelungstiefe (eingebettete Dateien, ZIP im ZIP)
+    pub(crate) depth: u8,
+}
+
+/// Tiefste Verschachtelung, die noch verarbeitet wird.
+pub(crate) const MAX_DEPTH: u8 = 3;
+
+impl Options {
+    pub const ANONYMIZE: Options = Options { anonymize: true, depth: 0 };
+    pub const DEANONYMIZE: Options = Options { anonymize: false, depth: 0 };
+
+    /// Optionen für eine eingebettete Datei; None, wenn sie zu tief liegt.
+    pub(crate) fn nested(self) -> Option<Options> {
+        (self.depth < MAX_DEPTH).then_some(Options { depth: self.depth + 1, ..self })
+    }
 }
 
 /// Ergebnis einer verarbeiteten Datei.
@@ -167,11 +191,47 @@ pub struct FileStats {
     pub residual_matches: Vec<String>,
     /// Hinweise ohne Namen, z.B. «2 Dateien im ZIP übersprungen (.doc)»
     pub warnings: Vec<String>,
+    /// Eingebettete Bilder (Word, Excel, PowerPoint, OpenDocument, SVG, Notebooks …)
+    pub images: usize,
+    /// PDF: Seiten mit Bildern
+    pub image_pages: usize,
+    /// Entfernte PDF-Anhänge
+    pub attachments_removed: usize,
+    /// Eingebettete Objekte, die Nema nicht lesen kann (OLE, .bin, zu tief verschachtelt)
+    pub unreadable_embedded: usize,
 }
 
 impl FileStats {
-    fn from_counts(replacements: usize, per_identifier: HashMap<String, usize>) -> Self {
+    pub(crate) fn from_counts(replacements: usize, per_identifier: HashMap<String, usize>) -> Self {
         Self { replacements, per_identifier, ..Default::default() }
+    }
+
+    pub(crate) fn from_hits(h: crate::textview::Hits) -> Self {
+        Self::from_counts(h.replacements, h.per_identifier)
+    }
+
+    /// Zähler als Hinweise ohne Namen (nur für die oberste Datei, damit
+    /// eingebettete Dateien nicht einzeln gemeldet werden).
+    fn add_count_warnings(&mut self) {
+        if self.images > 0 {
+            let n = self.images;
+            let what = if n == 1 { "1 eingebettetes Bild".to_string() } else { format!("{n} eingebettete Bilder") };
+            self.warnings.push(format!("{what}: Bilder bitte selbst prüfen, sie können Namen, Gesichter oder Unterschriften zeigen."));
+        }
+        if self.image_pages > 0 {
+            let n = self.image_pages;
+            let what = if n == 1 { "1 Seite mit Bild".to_string() } else { format!("{n} Seiten mit Bildern") };
+            self.warnings.push(format!("{what}: Bilder bitte selbst prüfen, sie können Namen, Gesichter oder Unterschriften zeigen."));
+        }
+        if self.attachments_removed > 0 {
+            let n = self.attachments_removed;
+            let what = if n == 1 { "1 Anhang".to_string() } else { format!("{n} Anhänge") };
+            self.warnings.push(format!("{what} im PDF entfernt (Nema kann Anhänge nicht prüfen)."));
+        }
+        if self.unreadable_embedded > 0 {
+            let n = self.unreadable_embedded;
+            self.warnings.push(format!("{n} eingebettete(s) Objekt(e) konnte Nema nicht lesen: bitte in der Datei selbst prüfen oder entfernen."));
+        }
     }
 
     pub(crate) fn merge(&mut self, other: FileStats) {
@@ -181,36 +241,49 @@ impl FileStats {
         }
         self.residual_matches.extend(other.residual_matches);
         self.warnings.extend(other.warnings);
+        self.images += other.images;
+        self.image_pages += other.image_pages;
+        self.attachments_removed += other.attachments_removed;
+        self.unreadable_embedded += other.unreadable_embedded;
     }
 }
 
-/// Verarbeitet eine Datei mit dem Mapping (suchtext → ersatz).
+/// Verarbeitet eine Datei mit dem Mapping (suchtext → ersatz) für den Hinweg.
 pub fn process_file(input: &Path, output: &Path, mapping: &[(String, String)]) -> Result<FileStats, FormatError> {
+    process_file_with(input, output, mapping, Options::ANONYMIZE)
+}
+
+/// Verarbeitet eine Datei. Schlägt das fehl, wird eine unfertige Ausgabe gelöscht.
+pub fn process_file_with(input: &Path, output: &Path, mapping: &[(String, String)], opts: Options) -> Result<FileStats, FormatError> {
+    let result = process_inner(input, output, mapping, opts);
+    match result {
+        Ok(mut stats) => {
+            if opts.depth == 0 && opts.anonymize {
+                stats.add_count_warnings();
+            }
+            Ok(stats)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            Err(e)
+        }
+    }
+}
+
+fn process_inner(input: &Path, output: &Path, mapping: &[(String, String)], opts: Options) -> Result<FileStats, FormatError> {
     match format_of(input).ok_or_else(|| FormatError::Unsupported(ext_of(input)))? {
-        Format::Docx => {
-            let s = docx::process_docx(input, output, mapping)?;
-            Ok(FileStats::from_counts(s.replacements, s.per_identifier))
-        }
-        Format::Pdf => {
-            let s = pdf::process_pdf(input, output, mapping)?;
-            Ok(FileStats { residual_matches: s.residual_matches, ..FileStats::from_counts(s.replacements, s.per_identifier) })
-        }
-        Format::Text(kind) => {
-            let (n, per) = textfile::process_text_file(input, output, kind, mapping)?;
-            Ok(FileStats::from_counts(n, per))
-        }
-        Format::Office(kind) => {
-            let h = office::process_office(input, output, kind, mapping)?;
-            Ok(FileStats::from_counts(h.replacements, h.per_identifier))
-        }
-        Format::Zip => archive::process_zip(input, output, mapping),
+        Format::Docx => docx::process_docx_with(input, output, mapping, opts),
+        Format::Pdf => Ok(pdf::process_pdf_with(input, output, mapping, opts)?),
+        Format::Text(kind) => textfile::process_text_file(input, output, kind, mapping),
+        Format::Office(kind) => office::process_office(input, output, kind, mapping, opts),
+        Format::Zip => archive::process_zip(input, output, mapping, opts),
     }
 }
 
 /// Sucht Tippfehler-Varianten der Namen (Review-Liste).
 pub fn scan_fuzzy(input: &Path, mapping: &[(String, String)]) -> Result<Vec<FuzzyHit>, FormatError> {
     match format_of(input).ok_or_else(|| FormatError::Unsupported(ext_of(input)))? {
-        Format::Docx => Ok(docx::scan_fuzzy_docx(input, mapping)?),
+        Format::Docx => office::scan_fuzzy_office(input, OfficeKind::Docx, mapping),
         Format::Pdf => Ok(pdf::scan_fuzzy_pdf(input, mapping)?),
         Format::Text(kind) => Ok(textfile::scan_fuzzy_text(input, kind, mapping)?),
         Format::Office(kind) => office::scan_fuzzy_office(input, kind, mapping),

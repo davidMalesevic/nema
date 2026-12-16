@@ -29,6 +29,8 @@ pub(crate) enum Decode {
     /// Leerer Rohbereich, der als ein Leerzeichen zählt (z.B. <text:s/>, <a:br/>):
     /// trennt Wörter, ohne dass im Rohtext etwas steht.
     Space,
+    /// Leerer Rohbereich, der als Bindestrich zählt (Words `<w:noBreakHyphen/>`).
+    Hyphen,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,8 +64,8 @@ impl View {
 
 pub(crate) fn view(raw: &str, seg: Seg) -> View {
     let mut v = View { text: String::new(), raw_at: Vec::new() };
-    if seg.decode == Decode::Space {
-        v.push(' ', seg.start);
+    if matches!(seg.decode, Decode::Space | Decode::Hyphen) {
+        v.push(if seg.decode == Decode::Space { ' ' } else { '-' }, seg.start);
         v.raw_at.push(seg.end);
         return v;
     }
@@ -71,7 +73,7 @@ pub(crate) fn view(raw: &str, seg: Seg) -> View {
     let mut i = 0;
     while i < s.len() {
         let decoded = match seg.decode {
-            Decode::Raw | Decode::Space => None,
+            Decode::Raw | Decode::Space | Decode::Hyphen => None,
             Decode::Xml => decode_entity(&s[i..], false),
             Decode::Html => decode_entity(&s[i..], true),
             Decode::Json => decode_json_escape(&s[i..]),
@@ -170,6 +172,11 @@ pub(crate) fn group_text(raw: &str, group: &[Seg]) -> (String, Vec<usize>) {
 }
 
 // ------------------------------------------------------------ Escapes
+
+/// XML-Entitäten auflösen (für Vergleiche, nicht zum Ersetzen).
+pub(crate) fn unescape_xml(s: &str) -> String {
+    view(s, Seg::new(0, s.len(), Decode::Xml)).text
+}
 
 pub(crate) fn escape_xml_attr(s: &str) -> String {
     s.replace('&', "&amp;")

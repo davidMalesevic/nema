@@ -174,12 +174,15 @@ pub(crate) fn process_bytes(bytes: &[u8], kind: TextKind, mapping: &[(String, St
     })
 }
 
-pub(crate) fn process_text_file(input: &Path, output: &Path, kind: TextKind, mapping: &[(String, String)]) -> Result<(usize, std::collections::HashMap<String, usize>), crate::formats::FormatError> {
+pub(crate) fn process_text_file(input: &Path, output: &Path, kind: TextKind, mapping: &[(String, String)]) -> Result<crate::formats::FileStats, crate::formats::FormatError> {
     let bytes = std::fs::read(input)?;
     let mut hits = Hits::default();
     let out = process_bytes(&bytes, kind, mapping, &mut hits)?;
-    std::fs::write(output, out)?;
-    Ok((hits.replacements, hits.per_identifier))
+    std::fs::write(output, &out)?;
+    let mut stats = crate::formats::FileStats::from_hits(hits);
+    // eingebettete Bilder (SVG, HTML, Markdown, Notebooks)
+    stats.images = crate::images::count_in_text(&decode(&bytes).0);
+    Ok(stats)
 }
 
 /// Tippfehler-Suche zeilenweise; Fundstelle «Zeile N».
