@@ -26,7 +26,7 @@ fn c6_placeholders_differ_between_projects() {
     // je Art nicht immer gleich sind (in 0.1.6 waren sie es).
     let results: Vec<Vec<String>> = (0..10)
         .map(|i| {
-            let mut v = ProjectVault::new(&format!("Projekt {i}"));
+            let mut v = ProjectVault::new(format!("Projekt {i}"));
             v.link_class(class, &roster);
             words(&apply_to_text(text, &anonymize_mapping(&v)))
         })
