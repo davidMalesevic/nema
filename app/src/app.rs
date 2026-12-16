@@ -472,7 +472,7 @@ impl App {
     fn try_create_vault(&mut self) {
         self.setup_tried = true;
         self.setup_msg.clear();
-        if self.setup_pw1.len() < 8 || self.setup_pw1 != self.setup_pw2 {
+        if self.setup_pw1.chars().count() < MIN_PW || self.setup_pw1 != self.setup_pw2 {
             return; // Fehler stehen inline an den Feldern
         }
         match VaultStore::init(&self.dir, self.setup_keychain, Some(self.setup_pw1.as_str())) {
@@ -507,16 +507,16 @@ impl App {
             }
             ui.add_space(8.0);
 
-            let too_short = self.setup_tried && self.setup_pw1.len() < 8;
+            let too_short = self.setup_tried && self.setup_pw1.chars().count() < MIN_PW;
             let mismatch = (self.setup_tried || !self.setup_pw2.is_empty()) && self.setup_pw1 != self.setup_pw2;
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            widgets::field_label(ui, &p, "Backup-Passwort (min. 8 Zeichen)");
+            widgets::field_label(ui, &p, &format!("Backup-Passwort (min. {MIN_PW} Zeichen)"));
             let r1 = widgets::password_field(ui, &p, &mut self.setup_pw1, "", too_short, &mut self.show_pw1);
             if too_short {
-                widgets::error_line(ui, &p, "Das Passwort braucht mindestens 8 Zeichen");
+                widgets::error_line(ui, &p, &format!("Das Passwort braucht mindestens {MIN_PW} Zeichen"));
             } else {
-                widgets::help(ui, &p, "Fallback, falls der Schlüsselbund mal nicht verfügbar ist.");
+                widgets::help(ui, &p, "Fallback, falls der Schlüsselbund mal nicht verfügbar ist. Wer eine Kopie der Datei «key.meta» hat, kann ohne Begrenzung Passwörter ausprobieren: Wähle ein langes Passwort, das du nirgends sonst verwendest, z.B. vier zufällige Wörter.");
             }
             ui.add_space(6.0);
 
@@ -1120,6 +1120,9 @@ fn context_cell(ui: &mut Ui, p: &Palette, context: &str, matched: &str) {
         }
     });
 }
+
+/// Mindestlänge für ein neues Backup-Passwort
+const MIN_PW: usize = nema_core::store::MIN_PASSWORD_CHARS;
 
 const NO_PERSON_WARNING: &str = "ACHTUNG: keine Person aus dem Projekt erkannt — fehlt sie in der Klassenliste oder ist ihr Name dort anders geschrieben? Datei nicht weitergeben, bevor das geklärt ist.";
 

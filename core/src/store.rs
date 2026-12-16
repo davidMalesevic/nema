@@ -9,6 +9,11 @@
 //!   roster.nema         verschlüsselte Lernenden-Verwaltung (Klassen)
 //! ```
 //!
+//! Jede Datei ist mit einem Kontext verschlüsselt, der ihren Platz nennt
+//! (`nema:index`, `nema:project:<id>` …): Vertauschte Dateien fallen beim
+//! Laden auf. Unter Linux und macOS sind die Dateien nur für den eigenen
+//! Benutzer lesbar (0600, Ordner 0700).
+//!
 //! Der Masterkey liegt im OS-Schlüsselbund (Modus `Keychain`) oder wird aus
 //! einem Master-Passwort abgeleitet (Modus `Password`, Fallback wenn kein
 //! Schlüsselbund verfügbar ist).
@@ -23,6 +28,26 @@ use uuid::Uuid;
 const KEY_META: &str = "key.meta";
 const INDEX: &str = "index.nema";
 const PROJECTS_DIR: &str = "projects";
+
+/// Mindestlänge für neue Backup-Passwörter (Zeichen). Bestehende kürzere
+/// Passwörter funktionieren weiter.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
+/// Ordner anlegen; unter Unix nur für den eigenen Benutzer (0700).
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    restrict_dir(dir);
+    Ok(())
+}
+
+/// Rechte eines Ordners auf 0700 setzen (nur Unix, Fehler werden übergangen).
+fn restrict_dir(_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -56,7 +81,12 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
     let tmp = dir.join(format!(".{name}.{}.tmp", hex::encode(rnd)));
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // nur für den eigenen Benutzer lesbar
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -91,6 +121,10 @@ struct KeyMeta {
     /// Fallback, wenn der OS-Schlüsselbund nicht verfügbar ist.
     #[serde(skip_serializing_if = "Option::is_none")]
     wrapped_key: Option<String>,
+    /// Argon2id-Parameter für das Backup-Passwort; fehlen sie (ältere
+    /// Tresore), gelten die Werte bis 0.1.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    argon2: Option<crypto::Argon2Params>,
 }
 
 #[derive(Clone)]
@@ -129,20 +163,21 @@ impl VaultStore {
     /// damit der Tresor auch nach einem Neustart ohne Schlüsselbund (z.B.
     /// gesperrtes Login-Keyring) per Passwort entsperrt werden kann.
     pub fn init(dir: &Path, use_keychain: bool, password: Option<&str>) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(dir)?;
-        std::fs::create_dir_all(dir.join(PROJECTS_DIR))?;
+        create_private_dir(dir)?;
+        create_private_dir(&dir.join(PROJECTS_DIR))?;
 
         let password = password.ok_or_else(|| {
             StoreError::InvalidState("Backup-Passwort erforderlich".into())
         })?;
-        if password.len() < 8 {
-            return Err(StoreError::InvalidState(
-                "Passwort muss mindestens 8 Zeichen haben".into(),
-            ));
+        if password.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(StoreError::InvalidState(format!(
+                "Passwort muss mindestens {MIN_PASSWORD_CHARS} Zeichen haben"
+            )));
         }
 
         let salt = crypto::new_salt();
-        let kek = crypto::derive_key_from_password(password, &salt);
+        let argon2 = crypto::Argon2Params::CURRENT;
+        let kek = crypto::derive_key_with(password, &salt, argon2)?;
         let key = MasterKey::random();
         let verifier = crypto::make_verifier(&key);
         let wrapped_key = hex::encode(crypto::wrap_key(&kek, &key));
@@ -165,6 +200,7 @@ impl VaultStore {
             salt: Some(crypto::salt_to_b64(&salt)),
             verifier: Some(verifier),
             wrapped_key: Some(wrapped_key),
+            argon2: Some(argon2),
         };
         write_atomic(&dir.join(KEY_META), &serde_json::to_vec_pretty(&meta)?)?;
         let store = Self { dir: dir.to_path_buf(), key, mode };
@@ -186,6 +222,8 @@ impl VaultStore {
                         return Err(StoreError::KeychainMismatch);
                     }
                 }
+                restrict_dir(dir);
+                restrict_dir(&dir.join(PROJECTS_DIR));
                 Ok(Self { dir: dir.to_path_buf(), key, mode: KeyMode::Keychain })
             }
             KeyMode::Password => Err(StoreError::InvalidState(
@@ -202,14 +240,16 @@ impl VaultStore {
             .salt
             .ok_or_else(|| StoreError::InvalidState("kein Salt in key.meta".into()))?;
         let salt = crypto::salt_from_b64(&salt_b64)?;
-        let kek = crypto::derive_key_from_password(password, &salt);
+        let kek = crypto::derive_key_with(password, &salt, meta.argon2.unwrap_or(crypto::Argon2Params::LEGACY))?;
         let key = match &meta.wrapped_key {
             Some(w) => {
                 let data = hex::decode(w).map_err(|_| StoreError::InvalidState("wrapped_key ungültig".into()))?;
                 crypto::unwrap_key(&kek, &data).map_err(|_| StoreError::WrongPassword)?
             }
-            None => crypto::derive_key_from_password(password, &salt),
+            None => kek,
         };
+        restrict_dir(dir);
+        restrict_dir(&dir.join(PROJECTS_DIR));
         if let Some(v) = &meta.verifier {
             if !crypto::check_verifier(&key, v) {
                 return Err(StoreError::WrongPassword);
@@ -243,15 +283,27 @@ impl VaultStore {
         let mut n = 0;
         for f in files.iter().filter(|f| f.is_file()) {
             let data = std::fs::read(f)?;
-            if crypto::open_json::<serde_json::Value>(&self.key, &data).is_ok() {
+            let aad = aad_for(f);
+            if crypto::open_json::<serde_json::Value>(&self.key, &data, &aad).is_ok() {
                 continue;
             }
-            if let Ok(v) = crypto::open_json::<serde_json::Value>(stale, &data) {
-                write_atomic(f, &crypto::seal_json(&self.key, &v)?)?;
+            if let Ok(v) = crypto::open_json::<serde_json::Value>(stale, &data, &aad) {
+                write_atomic(f, &crypto::seal_json(&self.key, &v, &aad)?)?;
                 n += 1;
             }
         }
         Ok(n)
+    }
+
+    /// Datei verschlüsselt und an ihren Platz gebunden schreiben.
+    fn seal<T: Serialize + ?Sized>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
+        write_atomic(path, &crypto::seal_json(&self.key, value, &aad_for(path))?)?;
+        Ok(())
+    }
+
+    /// Datei lesen und entschlüsseln; der Platz muss stimmen.
+    fn open<T: serde::de::DeserializeOwned>(&self, path: &Path, data: &[u8]) -> Result<T, StoreError> {
+        Ok(crypto::open_json(&self.key, data, &aad_for(path))?)
     }
 
     fn read_key_meta(dir: &Path) -> Result<KeyMeta, StoreError> {
@@ -277,12 +329,11 @@ impl VaultStore {
 
     pub fn list_projects(&self) -> Result<Vec<ProjectMeta>, StoreError> {
         let data = std::fs::read(self.index_path())?;
-        Ok(crypto::open_json(&self.key, &data)?)
+        self.open(&self.index_path(), &data)
     }
 
     fn save_index(&self, list: &[ProjectMeta]) -> Result<(), StoreError> {
-        write_atomic(&self.index_path(), &crypto::seal_json(&self.key, list)?)?;
-        Ok(())
+        self.seal(&self.index_path(), list)
     }
 
     pub fn create_project(&self, name: &str) -> Result<ProjectVault, StoreError> {
@@ -310,23 +361,27 @@ impl VaultStore {
     pub fn save_project(&self, vault: &ProjectVault) -> Result<(), StoreError> {
         let path = self.project_path(vault.id);
         if let Ok(data) = std::fs::read(&path) {
-            if let Ok(v) = crypto::open_json::<serde_json::Value>(&self.key, &data) {
+            if let Ok(v) = self.open::<serde_json::Value>(&path, &data) {
                 check_version(&v)?;
             }
         }
         check_version(&serde_json::to_value(vault)?)?;
-        write_atomic(&path, &crypto::seal_json(&self.key, vault)?)?;
-        Ok(())
+        self.seal(&path, vault)
     }
 
     /// Lädt ein Projekt. Projekte aus einer älteren Version werden umgestellt
     /// (Codes kommen dazu); vorher wird die Datei unverändert gesichert.
     pub fn load_project(&self, id: Uuid) -> Result<ProjectVault, StoreError> {
-        let data = std::fs::read(self.project_path(id))
-            .map_err(|_| StoreError::NotFound(id.to_string()))?;
-        let value: serde_json::Value = crypto::open_json(&self.key, &data)?;
+        let path = self.project_path(id);
+        let data = std::fs::read(&path).map_err(|_| StoreError::NotFound(id.to_string()))?;
+        let value: serde_json::Value = self.open(&path, &data)?;
         check_version(&value)?;
         let mut vault: ProjectVault = serde_json::from_value(value)?;
+        // Auch alte Dateien (NEM1, ohne Bindung) dürfen nicht als anderes
+        // Projekt geladen werden.
+        if vault.id != id {
+            return Err(StoreError::InvalidState(format!("Projektdatei {id} enthält ein anderes Projekt")));
+        }
         if vault.version < crate::project::CURRENT_VERSION {
             let backup = self.backup_path(id, vault.version);
             if !backup.exists() {
@@ -361,13 +416,12 @@ impl VaultStore {
         if !p.exists() {
             return Ok(crate::roster::Roster::default());
         }
-        let data = std::fs::read(p)?;
-        Ok(crypto::open_json(&self.key, &data)?)
+        let data = std::fs::read(&p)?;
+        self.open(&p, &data)
     }
 
     pub fn save_roster(&self, roster: &crate::roster::Roster) -> Result<(), StoreError> {
-        write_atomic(&self.roster_path(), &crypto::seal_json(&self.key, roster)?)?;
-        Ok(())
+        self.seal(&self.roster_path(), roster)
     }
 
     // --- Audit-Log (Läufe) ---
@@ -380,8 +434,7 @@ impl VaultStore {
     pub fn log_run(&self, run: &crate::runs::RunRecord) -> Result<(), StoreError> {
         let mut runs = self.list_runs()?;
         runs.push(run.clone());
-        write_atomic(&self.runs_path(), &crypto::seal_json(&self.key, &runs)?)?;
-        Ok(())
+        self.seal(&self.runs_path(), &runs)
     }
 
     /// Liest das Audit-Log (entschlüsselt). Enthält nur Pseudonyme, nie Klarnamen.
@@ -390,9 +443,21 @@ impl VaultStore {
         if !p.exists() {
             return Ok(Vec::new());
         }
-        let data = std::fs::read(p)?;
-        Ok(crypto::open_json(&self.key, &data)?)
+        let data = std::fs::read(&p)?;
+        self.open(&p, &data)
     }
+}
+
+/// Kontext (AAD) einer Tresordatei aus ihrem Pfad: Dateityp und bei
+/// Projekten die ID (auch für Sicherungen `<id>.v1-sicherung.nema`).
+fn aad_for(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let in_projects = path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == PROJECTS_DIR);
+    if in_projects {
+        let id = name.split('.').next().unwrap_or_default();
+        return format!("nema:project:{id}");
+    }
+    format!("nema:{}", name.strip_suffix(".nema").unwrap_or(&name))
 }
 
 /// Lehnt Projektdateien ab, die eine neuere Version geschrieben hat.
@@ -466,7 +531,7 @@ mod tests {
         let vault = store.create_project("Platzhalter").unwrap();
         let mut json: serde_json::Value = serde_json::from_str(include_str!("../tests/data/projekt-0.1.6.json")).unwrap();
         json["id"] = serde_json::to_value(vault.id).unwrap();
-        std::fs::write(dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id)), crypto::seal_json(&store.key, &json).unwrap()).unwrap();
+        std::fs::write(dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id)), crypto::seal_json(&store.key, &json, &aad_for(&store.project_path(vault.id))).unwrap()).unwrap();
         let loaded = store.load_project(vault.id).unwrap();
         assert_eq!(loaded.persons.len(), 3);
         assert!(loaded.persons.iter().all(|p| loaded.code_for(p.id).is_some()));
@@ -499,7 +564,7 @@ mod tests {
         o.insert("pseudonyms".into(), serde_json::json!([{"person_id": pid, "first_name": "Vera", "last_name": "Lindner"}]));
         o.insert("terms".into(), serde_json::json!([{"text": "INF 24a", "replacement": "KL-B399E2", "active": true}]));
         let path = dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id));
-        let old_bytes = crypto::seal_json(&store.key, &json).unwrap();
+        let old_bytes = crypto::seal_json(&store.key, &json, &aad_for(&store.project_path(vault.id))).unwrap();
         std::fs::write(&path, &old_bytes).unwrap();
 
         let loaded = store.load_project(vault.id).unwrap();
@@ -518,7 +583,7 @@ mod tests {
         assert_eq!(backup, old_bytes);
         assert!(!String::from_utf8_lossy(&backup).contains("Müller"));
         // Auf Platte jetzt Version 2
-        let reloaded: serde_json::Value = crypto::open_json(&store.key, &std::fs::read(&path).unwrap()).unwrap();
+        let reloaded: serde_json::Value = crypto::open_json(&store.key, &std::fs::read(&path).unwrap(), &aad_for(&path)).unwrap();
         assert_eq!(reloaded["version"], crate::project::CURRENT_VERSION);
         store.delete_project(vault.id).unwrap();
         assert!(!store.backup_path(vault.id, 1).exists(), "Sicherung mitgelöscht");
@@ -535,7 +600,7 @@ mod tests {
         json["version"] = (crate::project::CURRENT_VERSION + 1).into();
         json["zukunft"] = "unbekanntes Feld".into();
         let path = dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id));
-        let bytes = crypto::seal_json(&store.key, &json).unwrap();
+        let bytes = crypto::seal_json(&store.key, &json, &aad_for(&store.project_path(vault.id))).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         assert!(matches!(store.load_project(vault.id), Err(StoreError::NewerVersion { .. })));
         assert!(matches!(store.save_project(&vault), Err(StoreError::NewerVersion { .. })));
@@ -558,7 +623,7 @@ mod tests {
     #[test]
     fn wrong_password_rejected() {
         let dir = tmpdir();
-        let _store = VaultStore::init(&dir, false, Some("richtig-123")).unwrap();
+        let _store = VaultStore::init(&dir, false, Some("richtig-12345")).unwrap();
         let err = VaultStore::unlock_with_password(&dir, "falsch-999").unwrap_err();
         assert!(matches!(err, StoreError::WrongPassword));
         let _ = std::fs::remove_dir_all(&dir);
@@ -639,4 +704,41 @@ mod tests {
         assert!(!String::from_utf8_lossy(&raw).contains("Müller"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Tresor aus 0.1.6: kurzes Passwort, keine Argon2-Angaben, alles NEM1.
+    /// Lässt sich öffnen; beim Speichern wird auf NEM2 umgestellt.
+    #[test]
+    fn legacy_vault_opens_and_upgrades() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join(PROJECTS_DIR)).unwrap();
+        let salt = crypto::new_salt();
+        let kek = crypto::derive_key_from_password("kurz-pw", &salt);
+        let key = MasterKey::random();
+        let meta = serde_json::json!({
+            "mode": "Password",
+            "salt": crypto::salt_to_b64(&salt),
+            "verifier": hex::encode(crypto::encrypt_v1(&key, b"nema-verify-v1")),
+            "wrapped_key": hex::encode(crypto::encrypt_v1(&kek, key.as_bytes())),
+        });
+        std::fs::write(dir.join(KEY_META), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let vault = ProjectVault::new("Alt");
+        let list = vec![ProjectMeta { id: vault.id, name: vault.name.clone(), created_at: vault.created_at }];
+        std::fs::write(dir.join(INDEX), crypto::encrypt_v1(&key, &serde_json::to_vec(&list).unwrap())).unwrap();
+        let ppath = dir.join(PROJECTS_DIR).join(format!("{}.nema", vault.id));
+        std::fs::write(&ppath, crypto::encrypt_v1(&key, &serde_json::to_vec(&vault).unwrap())).unwrap();
+
+        let store = VaultStore::unlock_with_password(&dir, "kurz-pw").unwrap();
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+        let loaded = store.load_project(vault.id).unwrap();
+        // umgestellt wird beim nächsten Speichern
+        assert!(crypto::is_legacy(&std::fs::read(&ppath).unwrap()));
+        store.save_project(&loaded).unwrap();
+        assert!(!crypto::is_legacy(&std::fs::read(&ppath).unwrap()));
+        // NEM1-Datei eines anderen Projekts an diesem Platz: abgelehnt
+        let other = ProjectVault::new("Fremd");
+        std::fs::write(&ppath, crypto::encrypt_v1(&key, &serde_json::to_vec(&other).unwrap())).unwrap();
+        assert!(store.load_project(vault.id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

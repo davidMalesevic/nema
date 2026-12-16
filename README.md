@@ -219,7 +219,13 @@ Andere Präfixe: MN, KL, BG, PN.
   (`%APPDATA%\nema`, `~/Library/Application Support/nema`, `~/.local/share/nema`).
 - Der Schlüssel liegt im **Schlüsselbund des Betriebssystems** (Windows Credential
   Manager, macOS Keychain, Linux Secret Service) und zusätzlich, mit deinem
-  **Backup-Passwort** geschützt (Argon2id), im Tresor.
+  **Backup-Passwort** geschützt (Argon2id, mindestens 12 Zeichen), im Tresor
+  (`key.meta`). Wer eine Kopie dieser Datei hat, kann ohne Begrenzung Passwörter
+  ausprobieren: Wähle ein langes Passwort, das du nirgends sonst verwendest.
+- Jede Tresordatei ist an ihren Platz gebunden (Dateityp und Projekt-ID gehen
+  in die Prüfsumme ein). Vertauschte oder kopierte Dateien lehnt Nema ab.
+- Unter macOS und Linux sind Tresordateien nur für deinen Benutzer lesbar
+  (Dateien 0600, Ordner 0700).
 - Das **Protokoll** enthält nur Codes, Dateinamen ohne Namen und Zähler, keine Klarnamen.
 - Keine Netzwerkzugriffe, keine Telemetrie.
 
@@ -233,6 +239,9 @@ Andere Präfixe: MN, KL, BG, PN.
   Versionen prüfen das Dateiformat nicht und würden die Codes beim nächsten
   Speichern verlieren. Neuere Versionen lehnen Dateien eines neueren Formats ab,
   statt sie zu überschreiben.
+- Ältere Tresordateien (Format `NEM1`) liest Nema weiter und schreibt sie beim
+  nächsten Speichern im neuen Format `NEM2`. Ältere Backup-Passwörter unter
+  12 Zeichen funktionieren weiter.
 - Tresordateien werden atomar geschrieben (temporäre Datei, dann umbenennen):
   Ein Absturz beim Speichern zerstört die Zuordnung nicht.
 

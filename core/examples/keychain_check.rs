@@ -16,7 +16,7 @@ fn main() {
     println!("keychain_backend_available = {}", crypto::keychain_backend_available());
     match mode {
         "save" => {
-            match VaultStore::init(&dir, true, Some("backup-123")) {
+            match VaultStore::init(&dir, true, Some("backup-123456")) {
                 Ok(store) => {
                     println!("init OK, mode = {:?}", store.mode());
                     let key = crypto::keychain_load_key();

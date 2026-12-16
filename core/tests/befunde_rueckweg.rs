@@ -184,9 +184,12 @@ fn d4_d5_d6_code_forms() {
     // D5: Zeichendreher ergibt nie einen gültigen Code
     // zwei verschiedene Zeichen vertauschen (bei gleichen Zeichen wäre es derselbe Code)
     let core: Vec<char> = c[3..].chars().collect();
-    let (i, j) = [(0, 1), (1, 2), (0, 2)].into_iter().find(|&(i, j)| core[i] != core[j]).unwrap();
     let mut t = core.clone();
-    t.swap(i, j);
+    match [(0, 1), (1, 2), (0, 2)].into_iter().find(|&(i, j)| core[i] != core[j]) {
+        Some((i, j)) => t.swap(i, j),
+        // drei gleiche Zeichen (z.B. LE-777): stattdessen das erste ändern
+        None => t[0] = nema_core::pseudonym::ALPHABET.chars().find(|x| *x != core[0]).unwrap(),
+    }
     let swapped = format!("LE-{}", t.iter().collect::<String>());
     assert!(!nema_core::pseudonym::is_valid_core(&swapped[3..]));
     // ein Zeichen geändert: nie gültig, nie der Code der Person

@@ -2,10 +2,14 @@
 //! liegt. Fallback ohne Schlüsselbund: Schlüssel wird per Argon2id aus einem
 //! Master-Passwort abgeleitet.
 //!
-//! Dateiformat: `NEM1` || 12-Byte-Nonce || Ciphertext+Tag
+//! Dateiformat: `NEM2` || 12-Byte-Nonce || Ciphertext+Tag. Bei `NEM2` geht
+//! ein Kontext als AAD in die Prüfsumme ein (Dateityp und Projekt-ID, z.B.
+//! `nema:project:<id>`): Eine Datei lässt sich nicht unbemerkt an einem anderen
+//! Platz laden. Das alte Format `NEM1` (ohne AAD) wird weiter gelesen und beim
+//! nächsten Speichern ersetzt.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -18,7 +22,29 @@ use zeroize::Zeroizing;
 
 pub const KEY_SIZE: usize = 32;
 const NONCE_SIZE: usize = 12;
-const MAGIC: &[u8; 4] = b"NEM1";
+const MAGIC: &[u8; 4] = b"NEM2";
+const MAGIC_V1: &[u8; 4] = b"NEM1";
+
+/// Kontext (AAD) für den Verifier und den gewrappten Masterkey in `key.meta`.
+const AAD_VERIFY: &str = "nema:verify";
+const AAD_KEY: &str = "nema:wrapped-key";
+
+/// Argon2id-Parameter. Fehlen sie in `key.meta` (ältere Tresore), gelten die
+/// Werte von [`Argon2Params::LEGACY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Argon2Params {
+    /// Speicher in KiB
+    pub m_cost: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl Argon2Params {
+    /// Werte bis Version 0.1.6 (64 MiB, t=3, p=1)
+    pub const LEGACY: Argon2Params = Argon2Params { m_cost: 65536, t_cost: 3, p_cost: 1 };
+    /// Werte für neue Tresore
+    pub const CURRENT: Argon2Params = Argon2Params::LEGACY;
+}
 
 #[cfg(not(test))]
 pub const KEYCHAIN_SERVICE: &str = "nema-anonymizer";
@@ -121,35 +147,43 @@ pub fn keychain_roundtrip_ok(key: &MasterKey) -> bool {
 
 /// Envelope: Masterkey mit einem passwort-abgeleiteten KEK verschlüsseln.
 pub fn wrap_key(kek: &MasterKey, key: &MasterKey) -> Vec<u8> {
-    encrypt(kek, key.as_bytes())
+    encrypt(kek, key.as_bytes(), AAD_KEY)
 }
 
 pub fn unwrap_key(kek: &MasterKey, data: &[u8]) -> Result<MasterKey, CryptoError> {
-    let plain = decrypt(kek, data)?;
+    let plain = decrypt(kek, data, AAD_KEY)?;
     let arr: [u8; KEY_SIZE] = plain.try_into().map_err(|_| CryptoError::Decrypt)?;
     Ok(MasterKey::from_bytes(arr))
 }
 
-/// Leitet einen Schlüssel per Argon2id aus einem Passwort ab (64 MiB, t=3, p=1).
+/// Leitet einen Schlüssel per Argon2id aus einem Passwort ab (Werte von
+/// [`Argon2Params::LEGACY`]).
 pub fn derive_key_from_password(password: &str, salt: &[u8; 16]) -> MasterKey {
-    let params = Params::new(65536, 3, 1, Some(KEY_SIZE)).expect("gültige Argon2-Parameter");
+    derive_key_with(password, salt, Argon2Params::LEGACY).expect("gültige Argon2-Parameter")
+}
+
+/// Wie [`derive_key_from_password`], mit gespeicherten Parametern. Ungültige
+/// Parameter (beschädigte `key.meta`) ergeben einen Formatfehler.
+pub fn derive_key_with(password: &str, salt: &[u8; 16], p: Argon2Params) -> Result<MasterKey, CryptoError> {
+    let params = Params::new(p.m_cost, p.t_cost, p.p_cost, Some(KEY_SIZE)).map_err(|_| CryptoError::Format)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = Zeroizing::new([0u8; KEY_SIZE]);
     argon2
         .hash_password_into(password.as_bytes(), salt, out.as_mut())
-        .expect("Argon2-Fehler");
-    MasterKey(out)
+        .map_err(|_| CryptoError::Format)?;
+    Ok(MasterKey(out))
 }
 
 fn cipher(key: &MasterKey) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(key.as_bytes()).expect("Schlüssellänge ist fix 32 Byte")
 }
 
-pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Vec<u8> {
+/// Verschlüsselt im Format `NEM2`; `aad` bindet die Daten an ihren Platz.
+pub fn encrypt(key: &MasterKey, plaintext: &[u8], aad: &str) -> Vec<u8> {
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     OsRng.fill_bytes(&mut nonce_bytes);
     let ct = cipher(key)
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext, aad: aad.as_bytes() })
         .expect("Verschlüsselung schlägt nicht fehl");
     let mut out = Vec::with_capacity(MAGIC.len() + NONCE_SIZE + ct.len());
     out.extend_from_slice(MAGIC);
@@ -158,34 +192,54 @@ pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn decrypt(key: &MasterKey, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    if data.len() < MAGIC.len() + NONCE_SIZE + 16 || &data[..MAGIC.len()] != MAGIC {
+/// Entschlüsselt `NEM2` (mit `aad`) und das alte `NEM1` (ohne AAD).
+pub fn decrypt(key: &MasterKey, data: &[u8], aad: &str) -> Result<Vec<u8>, CryptoError> {
+    if data.len() < MAGIC.len() + NONCE_SIZE + 16 {
         return Err(CryptoError::Format);
     }
     let nonce = Nonce::from_slice(&data[MAGIC.len()..MAGIC.len() + NONCE_SIZE]);
     let ct = &data[MAGIC.len() + NONCE_SIZE..];
-    cipher(key).decrypt(nonce, ct).map_err(|_| CryptoError::Decrypt)
+    let aad = match &data[..MAGIC.len()] {
+        m if m == MAGIC => aad.as_bytes(),
+        m if m == MAGIC_V1 => b"",
+        _ => return Err(CryptoError::Format),
+    };
+    cipher(key).decrypt(nonce, Payload { msg: ct, aad }).map_err(|_| CryptoError::Decrypt)
 }
 
-pub fn seal_json<T: Serialize + ?Sized>(key: &MasterKey, value: &T) -> Result<Vec<u8>, CryptoError> {
+/// Altes Format `NEM1` schreiben (nur für Tests der Umstellung).
+#[cfg(test)]
+pub(crate) fn encrypt_v1(key: &MasterKey, plaintext: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; NONCE_SIZE];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = cipher(key).encrypt(Nonce::from_slice(&nonce), plaintext).expect("Verschlüsselung");
+    [MAGIC_V1.as_ref(), &nonce, &ct].concat()
+}
+
+/// Im alten Format `NEM1` (ohne Bindung an den Platz)?
+pub fn is_legacy(data: &[u8]) -> bool {
+    data.starts_with(MAGIC_V1)
+}
+
+pub fn seal_json<T: Serialize + ?Sized>(key: &MasterKey, value: &T, aad: &str) -> Result<Vec<u8>, CryptoError> {
     let json = serde_json::to_vec(value).map_err(|_| CryptoError::Format)?;
-    Ok(encrypt(key, &json))
+    Ok(encrypt(key, &json, aad))
 }
 
-pub fn open_json<T: DeserializeOwned>(key: &MasterKey, data: &[u8]) -> Result<T, CryptoError> {
-    let plain = decrypt(key, data)?;
+pub fn open_json<T: DeserializeOwned>(key: &MasterKey, data: &[u8], aad: &str) -> Result<T, CryptoError> {
+    let plain = decrypt(key, data, aad)?;
     serde_json::from_slice(&plain).map_err(|_| CryptoError::Format)
 }
 
 /// Baut den Verifier für das Passwort-Modus: Versiegelter bekannter Klartext,
 /// an dem ein falsches Passwort erkannt wird.
 pub fn make_verifier(key: &MasterKey) -> String {
-    hex::encode(encrypt(key, VERIFY_PLAINTEXT))
+    hex::encode(encrypt(key, VERIFY_PLAINTEXT, AAD_VERIFY))
 }
 
 pub fn check_verifier(key: &MasterKey, verifier_hex: &str) -> bool {
     match hex::decode(verifier_hex) {
-        Ok(data) => decrypt(key, &data).map(|p| p == VERIFY_PLAINTEXT).unwrap_or(false),
+        Ok(data) => decrypt(key, &data, AAD_VERIFY).map(|p| p == VERIFY_PLAINTEXT).unwrap_or(false),
         Err(_) => false,
     }
 }
@@ -212,33 +266,46 @@ mod tests {
     #[test]
     fn roundtrip() {
         let key = MasterKey::random();
-        let data = encrypt(&key, b"hallo welt");
-        let back = decrypt(&key, &data).unwrap();
+        let data = encrypt(&key, b"hallo welt", "a");
+        let back = decrypt(&key, &data, "a").unwrap();
         assert_eq!(back, b"hallo welt");
+        // anderer Platz: schlägt fehl
+        assert!(matches!(decrypt(&key, &data, "b"), Err(CryptoError::Decrypt)));
+    }
+
+    #[test]
+    fn legacy_nem1_still_reads() {
+        let key = MasterKey::random();
+        let mut nonce = [0u8; NONCE_SIZE];
+        OsRng.fill_bytes(&mut nonce);
+        let ct = cipher(&key).encrypt(Nonce::from_slice(&nonce), b"alt".as_ref()).unwrap();
+        let data = [MAGIC_V1.as_ref(), &nonce, &ct].concat();
+        assert!(is_legacy(&data));
+        assert_eq!(decrypt(&key, &data, "egal").unwrap(), b"alt");
     }
 
     #[test]
     fn wrong_key_fails() {
         let k1 = MasterKey::random();
         let k2 = MasterKey::random();
-        let data = encrypt(&k1, b"geheim");
-        assert!(matches!(decrypt(&k2, &data), Err(CryptoError::Decrypt)));
+        let data = encrypt(&k1, b"geheim", "a");
+        assert!(matches!(decrypt(&k2, &data, "a"), Err(CryptoError::Decrypt)));
     }
 
     #[test]
     fn tamper_detected() {
         let key = MasterKey::random();
-        let mut data = encrypt(&key, b"geheim");
+        let mut data = encrypt(&key, b"geheim", "a");
         let n = data.len();
         data[n - 1] ^= 1;
-        assert!(decrypt(&key, &data).is_err());
+        assert!(decrypt(&key, &data, "a").is_err());
     }
 
     #[test]
     fn garbage_is_format_error() {
         let key = MasterKey::random();
-        assert!(matches!(decrypt(&key, b"xx"), Err(CryptoError::Format)));
-        assert!(matches!(decrypt(&key, b""), Err(CryptoError::Format)));
+        assert!(matches!(decrypt(&key, b"xx", "a"), Err(CryptoError::Format)));
+        assert!(matches!(decrypt(&key, b"", "a"), Err(CryptoError::Format)));
     }
 
     #[test]
@@ -273,8 +340,8 @@ mod tests {
         }
         let key = MasterKey::random();
         let v = Demo { name: "Müller".into(), n: 42 };
-        let sealed = seal_json(&key, &v).unwrap();
-        let back: Demo = open_json(&key, &sealed).unwrap();
+        let sealed = seal_json(&key, &v, "demo").unwrap();
+        let back: Demo = open_json(&key, &sealed, "demo").unwrap();
         assert_eq!(v, back);
 
         let verifier = make_verifier(&key);

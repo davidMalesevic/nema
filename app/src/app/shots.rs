@@ -19,7 +19,7 @@ fn save_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
 
 fn demo_store(dir: &std::path::Path) -> VaultStore {
     let _ = std::fs::remove_dir_all(dir);
-    let store = VaultStore::init(dir, false, Some("demo-passwort")).expect("Demo-Tresor");
+    let store = VaultStore::init(dir, false, Some("demo-passwort-1")).expect("Demo-Tresor");
     let mut v = store.create_project("Klassenarbeit 2026").expect("Projekt");
     for (first, last, mail, matr) in [
         ("Anna", "Müller", Some("a.mueller@schule.ch"), Some("2024-017")),
